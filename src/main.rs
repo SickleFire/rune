@@ -1,6 +1,7 @@
 use colored::*;
 use rune_code::agent::{AgentConfig, AgentRole, MultiAgentConfig, MultiAgentOrchestrator};
 use rune_code::api::LLMProvider;
+use rune_code::config::RuneConfig;
 use rustyline::Context;
 use rustyline::Editor;
 use rustyline::completion::{Completer, Pair};
@@ -10,7 +11,12 @@ use rustyline::hint::{Hinter, HistoryHinter};
 use rustyline::validate::Validator;
 use std::env;
 use std::error::Error;
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
+
+// ───────────────────────── Line editor helper ─────────────────────────
 
 struct RuneCodeHelper {
     hinter: HistoryHinter,
@@ -39,7 +45,7 @@ impl Completer for RuneCodeHelper {
         let line_up_to_cursor = &line[..pos];
 
         if line_up_to_cursor.starts_with('/') {
-            let commands = vec![
+            let commands = [
                 "/help",
                 "/tools",
                 "/context",
@@ -57,30 +63,28 @@ impl Completer for RuneCodeHelper {
                 "/undo",
                 "/provider",
                 "/init",
+                "/config",
+                "/render",
                 "/automations",
                 "/automation",
             ];
-
-            let mut pairs = Vec::new();
-            for cmd in commands {
-                if cmd.starts_with(line_up_to_cursor) {
-                    pairs.push(Pair {
-                        display: cmd.to_string(),
-                        replacement: cmd.to_string(),
-                    });
-                }
-            }
+            let pairs = commands
+                .iter()
+                .filter(|cmd| cmd.starts_with(line_up_to_cursor))
+                .map(|cmd| Pair {
+                    display: cmd.to_string(),
+                    replacement: cmd.to_string(),
+                })
+                .collect();
             return Ok((0, pairs));
         }
 
         if let Some(at_idx) = line_up_to_cursor.rfind('@') {
             let prefix = &line_up_to_cursor[at_idx + 1..];
             let mut pairs = Vec::new();
-
             if let Ok(workspace) = std::env::current_dir() {
                 collect_file_candidates(&workspace, prefix, &mut pairs, &self.tool_executor);
             }
-
             return Ok((at_idx + 1, pairs));
         }
 
@@ -91,7 +95,7 @@ impl Completer for RuneCodeHelper {
 impl rustyline::Helper for RuneCodeHelper {}
 
 fn collect_file_candidates(
-    dir: &std::path::Path,
+    dir: &Path,
     prefix: &str,
     pairs: &mut Vec<Pair>,
     tool_executor: &rune_code::tools::ToolExecutor,
@@ -102,24 +106,21 @@ fn collect_file_candidates(
     };
 
     let ignore_dirs = [".git", "target", ".cargo", "node_modules"];
+    let cwd = std::env::current_dir().unwrap_or_default();
 
     for entry in entries.filter_map(|e| e.ok()) {
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
 
-        if ignore_dirs.contains(&name_str.as_ref()) {
-            continue;
-        }
-
-        if tool_executor.is_read_excluded(&path) {
+        if ignore_dirs.contains(&name_str.as_ref()) || tool_executor.is_read_excluded(&path) {
             continue;
         }
 
         if path.is_dir() {
             collect_file_candidates(&path, prefix, pairs, tool_executor);
         } else if path.is_file() {
-            if let Ok(rel_path) = path.strip_prefix(std::env::current_dir().unwrap_or_default()) {
+            if let Ok(rel_path) = path.strip_prefix(&cwd) {
                 let rel_str = rel_path.to_string_lossy().replace('\\', "/");
                 if rel_str.starts_with(prefix)
                     || rel_str.to_lowercase().contains(&prefix.to_lowercase())
@@ -133,6 +134,598 @@ fn collect_file_candidates(
         }
     }
 }
+
+// ───────────────────────── Provider construction ─────────────────────────
+
+const PROVIDERS: [&str; 7] = [
+    "gemini",
+    "openai",
+    "groq",
+    "openrouter",
+    "anthropic",
+    "ollama",
+    "lmstudio",
+];
+
+fn key_or_env(configured: Option<&String>, var: &str) -> String {
+    configured
+        .filter(|k| !k.is_empty())
+        .cloned()
+        .unwrap_or_else(|| env::var(var).unwrap_or_default())
+}
+
+fn api_key(config: &RuneConfig, provider: &str) -> String {
+    match provider {
+        "gemini" => key_or_env(config.gemini_api_key.as_ref(), "GEMINI_API_KEY"),
+        "openai" => key_or_env(config.openai_api_key.as_ref(), "OPENAI_API_KEY"),
+        "groq" => key_or_env(config.groq_api_key.as_ref(), "GROQ_API_KEY"),
+        "openrouter" => key_or_env(config.openrouter_api_key.as_ref(), "OPENROUTER_API_KEY"),
+        "anthropic" => key_or_env(config.anthropic_api_key.as_ref(), "ANTHROPIC_API_KEY"),
+        _ => String::new(),
+    }
+}
+
+fn default_model(config: &RuneConfig, provider: &str) -> String {
+    let pick = |configured: &Option<String>, fallback: &str| {
+        configured.clone().unwrap_or_else(|| fallback.to_string())
+    };
+    match provider {
+        "gemini" => pick(&config.gemini_model, "gemini-3.5-flash-lite"),
+        "openai" => pick(&config.openai_model, "gpt-5.6-luna"),
+        "groq" => pick(&config.groq_model, "openai/gpt-oss-120b"),
+        "openrouter" => pick(&config.openrouter_model, "openai/gpt-4o-mini"),
+        "anthropic" => pick(&config.anthropic_model, "claude-3-5-sonnet"),
+        "ollama" => pick(&config.ollama_model, "llama3"),
+        "lmstudio" => pick(&config.lm_studio_model, "local-model"),
+        _ => String::new(),
+    }
+}
+
+/// Explicit provider from config if valid, otherwise the first provider that has a key.
+fn resolve_provider_name(config: &RuneConfig) -> Option<String> {
+    let requested = config
+        .provider
+        .as_deref()
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
+    if PROVIDERS.contains(&requested.as_str()) {
+        return Some(requested);
+    }
+    ["gemini", "openai", "groq", "openrouter", "anthropic"]
+        .into_iter()
+        .find(|p| !api_key(config, p).is_empty())
+        .map(String::from)
+}
+
+fn openai_compatible_v1(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/v1") {
+        base.to_string()
+    } else {
+        format!("{base}/v1")
+    }
+}
+
+fn build_provider(
+    config: &RuneConfig,
+    name: &str,
+    model: &str,
+    verbose: bool,
+) -> Option<Arc<dyn LLMProvider>> {
+    use rune_code::api::{
+        GeminiCascadingProvider, GeminiProvider, GroqProvider, OpenAIProvider, OpenRouterProvider,
+    };
+
+    let interval = Duration::from_millis(config.gemini_min_request_interval_ms);
+    let max_tpm = config.gemini_max_input_tokens_per_minute;
+
+    Some(match name {
+        "gemini" => {
+            let key = api_key(config, "gemini");
+            if config.enable_gemini_cascade {
+                let models = config.gemini_cascade_models.clone().unwrap_or_else(|| {
+                    vec![
+                        model.to_string(),
+                        "gemini-3.8-flash".to_string(),
+                        "gemini-3.6-flash".to_string(),
+                    ]
+                });
+                if verbose {
+                    println!("[Rune: Using Gemini Cascading Provider with models: {models:?}]");
+                }
+                Arc::new(
+                    GeminiCascadingProvider::new(key, models).with_request_limits(interval, max_tpm),
+                )
+            } else {
+                Arc::new(
+                    GeminiProvider::new(key, model.to_string())
+                        .with_request_limits(interval, max_tpm),
+                )
+            }
+        }
+        "openai" => Arc::new(
+            OpenAIProvider::new(api_key(config, "openai"), model.to_string())
+                .with_reasoning_effort("none"),
+        ),
+        "groq" => Arc::new(GroqProvider::new(api_key(config, "groq"), model.to_string())),
+        "openrouter" => Arc::new(OpenRouterProvider::new(
+            api_key(config, "openrouter"),
+            model.to_string(),
+        )),
+        // Anthropic's OpenAI-compatible endpoint (previously this hit api.openai.com).
+        "anthropic" => Arc::new(
+            OpenAIProvider::new(api_key(config, "anthropic"), model.to_string())
+                .with_base_url("https://api.anthropic.com/v1"),
+        ),
+        "ollama" => {
+            let base = config
+                .ollama_base_url
+                .as_deref()
+                .unwrap_or("http://localhost:11434");
+            let url = openai_compatible_v1(base);
+            if verbose {
+                println!("[Rune: Using Ollama local provider at {url} (model: {model})]");
+            }
+            Arc::new(
+                OpenAIProvider::new("ollama-local".into(), model.to_string()).with_base_url(url),
+            )
+        }
+        "lmstudio" => {
+            let base = config
+                .lm_studio_base_url
+                .as_deref()
+                .unwrap_or("http://localhost:1234/v1");
+            let url = openai_compatible_v1(base);
+            if verbose {
+                println!("[Rune: Using LM Studio local provider at {url} (model: {model})]");
+            }
+            Arc::new(
+                OpenAIProvider::new("lm-studio-local".into(), model.to_string())
+                    .with_base_url(url),
+            )
+        }
+        _ => return None,
+    })
+}
+
+// ───────────────────────── Orchestrator construction ─────────────────────────
+
+struct ToolFlags {
+    unity_lite: bool,
+    unity: bool,
+    godot: bool,
+    web: bool,
+    github: bool,
+    mysql: bool,
+    docker: bool,
+    mysql_url: Option<String>,
+}
+
+fn make_multi_config(multi: bool, config: &RuneConfig, active_model: &str) -> MultiAgentConfig {
+    if multi {
+        let architect_model = config
+            .architect_model
+            .clone()
+            .unwrap_or_else(|| active_model.to_string());
+        let coder_model = config
+            .coder_model
+            .clone()
+            .unwrap_or_else(|| active_model.to_string());
+        MultiAgentConfig {
+            agents: vec![
+                AgentConfig {
+                    name: "Architect".into(),
+                    role: AgentRole::Architect,
+                    model: architect_model,
+                    system_prompt: Some("You are the Architect agent. Your goal is to analyze user requests, inspect files, \
+        search code, and formulate clear step-by-step execution plans efficiently with minimal tokens. \
+        You cannot edit files or run commands — your only output is a plan.".into()),
+                },
+                AgentConfig {
+                    name: "Coder".into(),
+                    role: AgentRole::Coder,
+                    model: coder_model,
+                    system_prompt: Some("You are the Coder agent. Your goal is to take the user request and Architect's plan, then execute precise edits, run tests, and complete the implementation.".into()),
+                },
+            ],
+        }
+    } else {
+        MultiAgentConfig {
+            agents: vec![AgentConfig {
+                name: "RuneAgent".into(),
+                role: AgentRole::Coder,
+                model: active_model.to_string(),
+                system_prompt: None,
+            }],
+        }
+    }
+}
+
+macro_rules! add_tools {
+    ($orch:ident, $($tool:expr),+ $(,)?) => {
+        $( $orch = $orch.with_tool_on_all(Arc::new($tool)); )+
+    };
+}
+
+fn build_orchestrator(
+    provider: &Arc<dyn LLMProvider>,
+    workspace_root: &Path,
+    config: &RuneConfig,
+    multi_agent_mode: bool,
+    active_model: &str,
+    flags: &ToolFlags,
+    verbose: bool,
+) -> MultiAgentOrchestrator {
+    use rune_code::{
+        docker_tools as dk, github_tools as gh, godot_tools as gd, memory_tools as mem,
+        mysql_tools as my, notes_tools as notes, unity_tools as un, web_tools as web,
+    };
+
+    let mut orchestrator = MultiAgentOrchestrator::new_with_read_exclusions(
+        Arc::clone(provider),
+        workspace_root.to_path_buf(),
+        make_multi_config(multi_agent_mode, config, active_model),
+        config.excluded_read_paths.clone(),
+    )
+    .expect("Failed to initialize multi-agent orchestrator");
+
+    let say = |msg: &str| {
+        if verbose {
+            println!("{}", msg.cyan());
+        }
+    };
+
+    // Core persistent memory, notes and session tools: always on.
+    add_tools!(
+        orchestrator,
+        mem::RememberPreferenceTool,
+        mem::RecallMemoryTool,
+        mem::RecordFixTool,
+        mem::RecordFileRelationTool,
+        notes::ListRuneNotesTool,
+        notes::ReadRuneNoteTool,
+        notes::UpsertRuneNoteTool,
+        notes::SearchRuneNotesTool,
+        notes::RecallRelatedRuneNotesTool,
+    );
+
+    if flags.unity_lite {
+        say("Unity-lite editor tools enabled (inspection, validation & logs).");
+        add_tools!(
+            orchestrator,
+            un::UnityInspectSceneTool::new(),
+            un::UnityInspectComponentsTool::new(),
+            un::UnityFindAssetsTool::new(),
+            un::UnityValidateReferencesTool::new(),
+            un::UnityReadConsoleLogsTool::new(),
+        );
+    }
+
+    if flags.unity {
+        say("Unity editor tools enabled.");
+        add_tools!(
+            orchestrator,
+            un::UnityInspectSceneTool::new(),
+            un::UnitySetPropertyTool::new(),
+            un::UnityInspectComponentsTool::new(),
+            un::UnityAssignReferenceTool::new(),
+            un::UnityValidateReferencesTool::new(),
+            un::UnityAddComponentTool::new(),
+            un::UnityFindAssetsTool::new(),
+            un::UnityInstantiatePrefabTool::new(),
+            un::UnityCreateScriptableObjectTool::new(),
+            un::UnityRefreshAssetDatabaseTool::new(),
+            un::UnityReadConsoleLogsTool::new(),
+        );
+    }
+
+    if flags.godot {
+        say("Godot editor tools enabled.");
+        add_tools!(
+            orchestrator,
+            gd::GodotInspectSceneTool::new(),
+            gd::GodotInspectNodePropertiesTool::new(),
+            gd::GodotCreateNodeTool::new(),
+        );
+    }
+
+    if flags.web {
+        say("Web utility tools enabled.");
+        add_tools!(
+            orchestrator,
+            web::HttpRequestTool::new(),
+            web::FetchWebPageTool::new(),
+            web::CheckTcpPortTool::new(),
+        );
+    }
+
+    if flags.github {
+        say("GitHub integration tools enabled.");
+        add_tools!(
+            orchestrator,
+            gh::GitHubIssueTool::new(),
+            gh::GitHubPullRequestDiffTool::new(),
+            gh::GitHubCreateIssueTool::new(),
+            gh::GitHubCreateCommentTool::new(),
+            gh::GitHubCreatePullRequestTool::new(),
+        );
+    }
+
+    if flags.mysql {
+        say("MySQL database tools enabled.");
+        add_tools!(
+            orchestrator,
+            my::MysqlListTablesTool::new(flags.mysql_url.clone()),
+            my::MysqlDescribeTableTool::new(flags.mysql_url.clone()),
+            my::MysqlExecuteQueryTool::new(flags.mysql_url.clone()),
+        );
+    }
+
+    if flags.docker {
+        say("Docker container tools enabled.");
+        add_tools!(
+            orchestrator,
+            dk::DockerListContainersTool::new(),
+            dk::DockerContainerLogsTool::new(),
+            dk::DockerStartContainerTool::new(),
+            dk::DockerStopContainerTool::new(),
+            dk::DockerListImagesTool::new(),
+            dk::DockerInspectContainerTool::new(),
+        );
+    }
+
+    orchestrator
+}
+
+// ───────────────────────── rune.toml editing ─────────────────────────
+
+fn prompt_line(label: &str) -> String {
+    print!("{label}");
+    let _ = std::io::stdout().flush();
+    let mut input = String::new();
+    let _ = std::io::stdin().read_line(&mut input);
+    input.trim().to_string()
+}
+
+fn mask_secret(value: &str) -> String {
+    let tail: String = value.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    if value.chars().count() <= 4 {
+        "****".to_string()
+    } else {
+        format!("****{tail}")
+    }
+}
+
+/// Load rune.toml as a generic table so unknown/other settings survive edits.
+/// Refuses to continue if the file exists but can't be parsed (to avoid wiping it).
+fn load_config_table(path: &Path) -> Result<toml::Table, String> {
+    if !path.exists() {
+        return Ok(toml::Table::new());
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path:?}: {e}"))?;
+    text.parse::<toml::Table>()
+        .map_err(|e| format!("{path:?} is not valid TOML ({e}); fix it manually first"))
+}
+
+fn save_config_table(path: &Path, table: &toml::Table) -> std::io::Result<()> {
+    if path.exists() {
+        let _ = std::fs::copy(path, path.with_extension("toml.bak"));
+    }
+    let text = toml::to_string_pretty(table).map_err(std::io::Error::other)?;
+    std::fs::write(path, text)
+}
+
+fn run_config_wizard() {
+    let path = Path::new("rune.toml");
+    let mut table = match load_config_table(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{}", format!("Config editor aborted: {e}").red());
+            return;
+        }
+    };
+
+    println!("{}", "=== Rune Configuration Editor (/config) ===".cyan().bold());
+    println!("Editing {} (other settings are preserved; backup saved as rune.toml.bak).", path.display());
+    println!("Press Enter to keep the current value.");
+
+    let sections: [(&str, &[(&str, &str)]); 3] = [
+        (
+            "[1/3] Provider & API keys",
+            &[
+                ("provider", "Default provider (gemini|openai|groq|openrouter|anthropic|ollama|lmstudio)"),
+                ("gemini_api_key", "Gemini API key"),
+                ("openai_api_key", "OpenAI API key"),
+                ("groq_api_key", "Groq API key"),
+                ("openrouter_api_key", "OpenRouter API key"),
+                ("anthropic_api_key", "Anthropic API key"),
+            ],
+        ),
+        (
+            "[2/3] Models",
+            &[
+                ("gemini_model", "Gemini model"),
+                ("openai_model", "OpenAI model"),
+                ("groq_model", "Groq model"),
+                ("openrouter_model", "OpenRouter model"),
+                ("anthropic_model", "Anthropic model"),
+                ("architect_model", "Architect model (multi-agent)"),
+                ("coder_model", "Coder model (multi-agent)"),
+            ],
+        ),
+        (
+            "[3/3] Database",
+            &[("mysql_url", "MySQL URL (optional)")],
+        ),
+    ];
+
+    for (title, fields) in sections {
+        println!("\n{title}:");
+        for (key, label) in fields {
+            let current = table
+                .get(*key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let shown = if current.is_empty() {
+                "(empty)".to_string()
+            } else if key.ends_with("api_key") {
+                mask_secret(&current)
+            } else {
+                current.clone()
+            };
+            let input = prompt_line(&format!("  {label} [{shown}] : "));
+            if !input.is_empty() {
+                table.insert((*key).to_string(), toml::Value::String(input));
+            }
+        }
+    }
+
+    match save_config_table(path, &table) {
+        Ok(()) => {
+            println!("{}", format!("Updated {}", path.display()).green().bold());
+            println!("{}", "Restart Rune or use /provider to apply changes.".cyan());
+        }
+        Err(e) => eprintln!("{}", format!("Failed to write rune.toml: {e}").red()),
+    }
+}
+
+fn run_init_wizard() {
+    let path = Path::new("rune.toml");
+    if path.exists() {
+        let answer = prompt_line("rune.toml already exists. Overwrite? (y/N): ");
+        if !answer.eq_ignore_ascii_case("y") {
+            println!("{}", "Cancelled rune.toml initialization.".yellow());
+            return;
+        }
+    }
+
+    println!("{}", "=== Rune Configuration Wizard (/init) ===".cyan().bold());
+    println!("Choose default provider:");
+    for (i, p) in PROVIDERS.iter().enumerate() {
+        println!("  {}) {p}", i + 1);
+    }
+    let choice = prompt_line("Enter choice [1-7, default: 1]: ");
+    let provider = choice
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| PROVIDERS.get(n.wrapping_sub(1)).copied())
+        .or_else(|| PROVIDERS.iter().copied().find(|p| *p == choice.as_str()))
+        .unwrap_or("gemini");
+
+    let blank = RuneConfigDefaults;
+    let def_model = blank.model(provider);
+
+    let mut table = toml::Table::new();
+    table.insert("provider".into(), provider.into());
+
+    match provider {
+        "ollama" | "lmstudio" => {
+            let default_url = if provider == "ollama" {
+                "http://localhost:11434"
+            } else {
+                "http://localhost:1234/v1"
+            };
+            let url = prompt_line(&format!("Base URL [{default_url}]: "));
+            let url = if url.is_empty() { default_url.to_string() } else { url };
+            let key = if provider == "ollama" { "ollama_base_url" } else { "lm_studio_base_url" };
+            table.insert(key.into(), url.into());
+        }
+        _ => {
+            let key = prompt_line("API key (leave blank to use environment variable): ");
+            if !key.is_empty() {
+                table.insert(format!("{provider}_api_key"), key.into());
+            }
+        }
+    }
+
+    let model = prompt_line(&format!("Model name [{def_model}]: "));
+    let model = if model.is_empty() { def_model.to_string() } else { model };
+    let model_key = match provider {
+        "lmstudio" => "lm_studio_model".to_string(),
+        other => format!("{other}_model"),
+    };
+    table.insert(model_key, model.into());
+
+    match save_config_table(path, &table) {
+        Ok(()) => {
+            println!("{}", format!("Generated {}", path.display()).green().bold());
+            println!("{}", "Restart Rune or use /provider to load the new configuration.".cyan());
+        }
+        Err(e) => eprintln!("{}", format!("Failed to write rune.toml: {e}").red()),
+    }
+}
+
+struct RuneConfigDefaults;
+impl RuneConfigDefaults {
+    fn model(&self, provider: &str) -> &'static str {
+        match provider {
+            "openai" => "gpt-5.6-luna",
+            "groq" => "openai/gpt-oss-120b",
+            "anthropic" => "claude-3-5-sonnet",
+            "ollama" => "llama3",
+            "lmstudio" => "local-model",
+            "openrouter" => "openai/gpt-4o-mini",
+            _ => "gemini-3.5-flash-lite",
+        }
+    }
+}
+
+// ───────────────────────── Static help text ─────────────────────────
+
+const TOOL_LIST: &[(&str, &str)] = &[
+    ("list_files", "List files and directories in a given path"),
+    ("read_file", "Read a file's text, optionally a line range"),
+    ("write_file", "Write or overwrite a file (requires confirmation)"),
+    ("patch_file", "Surgical search-and-replace patch (requires confirmation)"),
+    ("search_code", "Instant BM25 code search via cix binary"),
+    ("search_symbol", "List the symbols of a file via cix"),
+    ("execute_commands", "Run a single shell command (requires confirmation)"),
+    ("execute_batch", "Run sequential shell commands (requires confirmation)"),
+    ("git_status", "Check the current git status"),
+    ("git_diff", "Show working-tree changes, optionally for one path"),
+    ("git_commit", "Stage all changes and commit (requires confirmation)"),
+    ("undo_git_checkpoint", "Undo the last file mutation via git stash checkpoint"),
+    ("github_read_issue", "Read GitHub issue details & comments (--github)"),
+    ("github_read_pr_diff", "Fetch a GitHub PR diff for review (--github)"),
+    ("github_create_issue", "Create a GitHub issue (confirmation) (--github)"),
+    ("github_create_comment", "Comment on a GitHub issue or PR (confirmation) (--github)"),
+    ("github_create_pull_request", "Create a GitHub pull request (confirmation) (--github)"),
+    ("mysql_list_tables", "List tables in the MySQL database (--mysql)"),
+    ("mysql_describe_table", "Describe a MySQL table's columns (--mysql)"),
+    ("mysql_execute_query", "Execute SQL against the MySQL database (--mysql)"),
+    ("docker_list_containers", "List Docker containers (--docker)"),
+    ("docker_container_logs", "Fetch container logs (--docker)"),
+    ("docker_start_container", "Start a container (confirmation) (--docker)"),
+    ("docker_stop_container", "Stop a container (confirmation) (--docker)"),
+    ("docker_list_images", "List local Docker images (--docker)"),
+    ("docker_inspect_container", "Inspect container config and state (--docker)"),
+    ("godot_inspect_scene", "Inspect the active Godot scene (--godot)"),
+    ("godot_inspect_node_properties", "Inspect Godot node properties (--godot)"),
+    ("godot_create_node", "Create a Godot node (confirmation) (--godot)"),
+];
+
+const HELP_LIST: &[(&str, &str)] = &[
+    ("/help", "Show this help message"),
+    ("/tools", "List available tools the agent can use"),
+    ("/context", "Show orchestrator info"),
+    ("/files", "Print the repository file tree"),
+    ("/auto [on|off]", "Toggle or set auto-approve mode"),
+    ("/plan [task]", "Enable planning mode (no mutating tools)"),
+    ("/execute", "Enable execution mode"),
+    ("/provider [name] [model]", "Switch or view provider (gemini|openai|groq|openrouter|anthropic|ollama|lmstudio)"),
+    ("/model [name]", "View or switch model"),
+    ("/render [file]", "Render rune-notes into an HTML knowledge graph"),
+    ("/init", "Generate rune.toml interactively"),
+    ("/config", "Edit rune.toml interactively (preserves other settings)"),
+    ("/clear or /reset", "Reset the conversation (rebuilds the orchestrator)"),
+    ("/undo", "Undo the last file mutation"),
+    ("/automations", "List configured automations"),
+    ("/automation ...", "Run, approve, revoke, or schedule an automation"),
+    ("exit or quit", "Exit the application"),
+];
+
+// ───────────────────────── main ─────────────────────────
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -148,8 +741,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let workspace_root = env::current_dir().expect("Failed to get current directory");
 
-    let config = rune_code::config::RuneConfig::load();
+    let config = RuneConfig::load();
 
+    // One-shot automation run (used by OS schedulers).
     if let Some(index) = cli_args.iter().position(|arg| arg == "--automation-run") {
         let name = cli_args.get(index + 1).ok_or_else(|| {
             std::io::Error::new(
@@ -199,235 +793,54 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let gemini_api_key = config.gemini_api_key.clone().unwrap_or_default();
-    let gemini_model = config
-        .gemini_model
-        .clone()
-        .unwrap_or("gemini-3.5-flash-lite".to_string());
-
-    let openai_api_key = config.openai_api_key.clone().unwrap_or_default();
-    let openai_model = config
-        .openai_model
-        .clone()
-        .unwrap_or("gpt-5.6-luna".to_string());
-
-    let groq_api_key = config.groq_api_key.clone().unwrap_or_default();
-    let groq_model = config
-        .groq_model
-        .clone()
-        .unwrap_or("openai/gpt-oss-120b".to_string());
-
-    let openrouter_api_key = config.openrouter_api_key.clone().unwrap_or_default();
-    let openrouter_model = config
-        .openrouter_model
-        .clone()
-        .unwrap_or("openai/gpt-4o-mini".to_string());
-
-    let anthropic_api_key = config.anthropic_api_key.clone().unwrap_or_default();
-    let anthropic_model = config
-        .anthropic_model
-        .clone()
-        .unwrap_or("claude-3-5-sonnet".to_string());
-
-    // Determine default provider based on config.provider or available keys
-    let provider_name = config.provider.as_deref().unwrap_or("auto");
-    let default_provider: Arc<dyn LLMProvider> = if provider_name.eq_ignore_ascii_case("gemini")
-        || (!gemini_api_key.is_empty() && provider_name == "auto")
-    {
-        if config.enable_gemini_cascade {
-            let cascade_models = config.gemini_cascade_models.clone().unwrap_or_else(|| {
-                vec![
-                    gemini_model.clone(),
-                    "gemini-3.8-flash".to_string(),
-                    "gemini-3.6-flash".to_string(),
-                ]
-            });
-            println!(
-                "[Rune: Using Gemini Cascading Provider with models: {:?}]",
-                cascade_models
-            );
-            Arc::new(
-                rune_code::api::GeminiCascadingProvider::new(
-                    gemini_api_key.clone(),
-                    cascade_models,
-                )
-                .with_request_limits(
-                    std::time::Duration::from_millis(config.gemini_min_request_interval_ms),
-                    config.gemini_max_input_tokens_per_minute,
-                ),
-            )
-        } else {
-            Arc::new(
-                rune_code::api::GeminiProvider::new(gemini_api_key.clone(), gemini_model.clone())
-                    .with_request_limits(
-                        std::time::Duration::from_millis(config.gemini_min_request_interval_ms),
-                        config.gemini_max_input_tokens_per_minute,
-                    ),
-            )
-        }
-    } else if provider_name.eq_ignore_ascii_case("openai")
-        || (!openai_api_key.is_empty() && provider_name == "auto")
-    {
-        Arc::new(
-            rune_code::api::OpenAIProvider::new(openai_api_key.clone(), openai_model.clone())
-                .with_reasoning_effort("none"),
-        )
-    } else if provider_name.eq_ignore_ascii_case("groq")
-        || (!groq_api_key.is_empty() && provider_name == "auto")
-    {
-        Arc::new(rune_code::api::GroqProvider::new(
-            groq_api_key.clone(),
-            groq_model.clone(),
-        ))
-    } else if provider_name.eq_ignore_ascii_case("openrouter")
-        || (!openrouter_api_key.is_empty() && provider_name == "auto")
-    {
-        Arc::new(rune_code::api::OpenRouterProvider::new(
-            openrouter_api_key.clone(),
-            openrouter_model.clone(),
-        ))
-    } else if provider_name.eq_ignore_ascii_case("anthropic")
-        || (!anthropic_api_key.is_empty() && provider_name == "auto")
-    {
-        Arc::new(
-            rune_code::api::OpenAIProvider::new(anthropic_api_key.clone(), anthropic_model.clone()) // Or Anthropic provider if implemented, falling back nicely
-                .with_reasoning_effort("none"),
-        )
-    } else if provider_name.eq_ignore_ascii_case("ollama") {
-        let base_url = config
-            .ollama_base_url
-            .as_deref()
-            .unwrap_or("http://localhost:11434");
-        let model = config.ollama_model.as_deref().unwrap_or("llama3");
-        println!(
-            "[Rune: Using Ollama local provider at {} (model: {})]",
-            base_url, model
+    // ── Provider ──
+    let Some(provider_name) = resolve_provider_name(&config) else {
+        eprintln!(
+            "{}",
+            "No LLM provider configured. Set an API key (Gemini, OpenAI, Groq, OpenRouter, Anthropic) \
+             in rune.toml or the environment, or choose ollama/lmstudio with `provider = \"...\"`. \
+             You can also run /init after setting one."
+                .red()
         );
-        Arc::new(
-            rune_code::api::OpenAIProvider::new("ollama-local".into(), model.into())
-                .with_reasoning_effort("none"),
-        )
-    } else if provider_name.eq_ignore_ascii_case("lmstudio") {
-        let base_url = config
-            .lm_studio_base_url
-            .as_deref()
-            .unwrap_or("http://localhost:1234/v1");
-        let model = config.lm_studio_model.as_deref().unwrap_or("local-model");
-        println!(
-            "[Rune: Using LM Studio local provider at {} (model: {})]",
-            base_url, model
-        );
-        Arc::new(
-            rune_code::api::OpenAIProvider::new("lm-studio-local".into(), model.into())
-                .with_reasoning_effort("none"),
-        )
-    } else if !gemini_api_key.is_empty() {
-        if config.enable_gemini_cascade {
-            let cascade_models = config.gemini_cascade_models.clone().unwrap_or_else(|| {
-                vec![
-                    gemini_model.clone(),
-                    "gemini-2.5-flash".to_string(),
-                    "gemini-3.5-flash-lite".to_string(),
-                ]
-            });
-            Arc::new(
-                rune_code::api::GeminiCascadingProvider::new(
-                    gemini_api_key.clone(),
-                    cascade_models,
-                )
-                .with_request_limits(
-                    std::time::Duration::from_millis(config.gemini_min_request_interval_ms),
-                    config.gemini_max_input_tokens_per_minute,
-                ),
-            )
-        } else {
-            Arc::new(
-                rune_code::api::GeminiProvider::new(gemini_api_key.clone(), gemini_model.clone())
-                    .with_request_limits(
-                        std::time::Duration::from_millis(config.gemini_min_request_interval_ms),
-                        config.gemini_max_input_tokens_per_minute,
-                    ),
-            )
-        }
-    } else if !openai_api_key.is_empty() {
-        Arc::new(
-            rune_code::api::OpenAIProvider::new(openai_api_key.clone(), openai_model.clone())
-                .with_reasoning_effort("none"),
-        )
-    } else if !groq_api_key.is_empty() {
-        Arc::new(rune_code::api::GroqProvider::new(
-            groq_api_key.clone(),
-            groq_model.clone(),
-        ))
-    } else if !openrouter_api_key.is_empty() {
-        Arc::new(rune_code::api::OpenRouterProvider::new(
-            openrouter_api_key.clone(),
-            openrouter_model.clone(),
-        ))
-    } else {
-        panic!(
-            "Please configure at least one LLM provider (Gemini, OpenAI, Groq, OpenRouter, Anthropic, Ollama, or LM Studio) via rune.toml or environment variables."
-        );
+        std::process::exit(1);
     };
+    let mut active_model = default_model(&config, &provider_name);
+    let mut current_provider: Arc<dyn LLMProvider> =
+        build_provider(&config, &provider_name, &active_model, true)
+            .expect("resolved provider name is always valid");
+    let mut model_override: Option<String> = None;
 
-    // Multi-agent setup (Max 2 agents: Architect & Coder)
+    // ── Orchestrator ──
+    let args: Vec<String> = env::args().collect();
     let multi_agent_mode = env::var("RUNE_MULTI_AGENT").unwrap_or_else(|_| "false".to_string())
         == "true"
-        || std::env::args().any(|arg| arg == "--multi-agent");
+        || args.iter().any(|arg| arg == "--multi-agent");
 
-    let multi_config = if multi_agent_mode {
-        // Use lightweight model for architect, powerful model for coder
-        let architect_model = config
-            .architect_model
-            .clone()
-            .unwrap_or_else(|| gemini_model.clone());
-        let coder_model = config
-            .coder_model
-            .clone()
-            .unwrap_or_else(|| openai_model.clone());
-        MultiAgentConfig {
-            agents: vec![
-                AgentConfig {
-                    name: "Architect".into(),
-                    role: AgentRole::Architect,
-                    model: architect_model,
-                    system_prompt: Some("You are the Architect agent. Your goal is to analyze user requests, inspect files, \
-        search code, and formulate clear step-by-step execution plans efficiently with minimal tokens. \
-        You cannot edit files or run commands — your only output is a plan.".into()),
-                },
-                AgentConfig {
-                    name: "Coder".into(),
-                    role: AgentRole::Coder,
-                    model: coder_model,
-                    system_prompt: Some("You are the Coder agent. Your goal is to take the user request and Architect's plan, then execute precise edits, run tests, and complete the implementation.".into()),
-                },
-            ],
-        }
-    } else {
-        let active_model = if !gemini_api_key.is_empty() {
-            gemini_model.clone()
-        } else if !openai_api_key.is_empty() {
-            openai_model.clone()
-        } else {
-            openai_model.clone()
-        };
-        MultiAgentConfig {
-            agents: vec![AgentConfig {
-                name: "RuneAgent".into(),
-                role: AgentRole::Coder,
-                model: active_model,
-                system_prompt: None,
-            }],
-        }
+    let mysql_url = config
+        .mysql_url
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| env::var("MYSQL_URL").ok().filter(|s| !s.is_empty()));
+    let flags = ToolFlags {
+        unity_lite: args.iter().any(|a| a == "--unity-lite"),
+        unity: args.iter().any(|a| a == "--unity"),
+        godot: args.iter().any(|a| a == "--godot"),
+        web: args.iter().any(|a| a == "--web"),
+        github: args.iter().any(|a| a == "--github") || env::var("GITHUB_TOKEN").is_ok(),
+        mysql: args.iter().any(|a| a == "--mysql") || mysql_url.is_some(),
+        docker: args.iter().any(|a| a == "--docker"),
+        mysql_url,
     };
 
-    let mut orchestrator = MultiAgentOrchestrator::new_with_read_exclusions(
-        Arc::clone(&default_provider),
-        workspace_root.clone(),
-        multi_config,
-        config.excluded_read_paths.clone(),
-    )
-    .expect("Failed to initialize multi-agent orchestrator");
+    let mut orchestrator = build_orchestrator(
+        &current_provider,
+        &workspace_root,
+        &config,
+        multi_agent_mode,
+        &active_model,
+        &flags,
+        true,
+    );
 
     if multi_agent_mode {
         println!(
@@ -435,200 +848,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
             format!(
                 "Multi-agent mode ENABLED ({} agents: Architect [{}] -> Coder [{}]).",
                 orchestrator.agent_count(),
-                config.architect_model.as_deref().unwrap_or(&gemini_model),
-                config.coder_model.as_deref().unwrap_or(&openai_model)
+                config.architect_model.as_deref().unwrap_or(&active_model),
+                config.coder_model.as_deref().unwrap_or(&active_model)
             )
             .cyan()
             .bold()
         );
     }
 
-    let args: Vec<String> = env::args().collect();
-    let enable_unity_lite = args.contains(&"--unity-lite".to_string());
-    let enable_unity = args.contains(&"--unity".to_string());
-    let enable_godot = args.contains(&"--godot".to_string());
-    let enable_web = args.contains(&"--web".to_string());
-    let enable_github = args.contains(&"--github".to_string()) || env::var("GITHUB_TOKEN").is_ok();
-    let enable_mysql = args.contains(&"--mysql".to_string())
-        || config.mysql_url.as_deref().map_or(false, |s| !s.is_empty())
-        || env::var("MYSQL_URL").map_or(false, |s| !s.is_empty());
-    let enable_docker = args.contains(&"--docker".to_string());
-
-    // Always enable core persistent memory, notes, and session memory tools
-    orchestrator = orchestrator
-        .with_tool_on_all(std::sync::Arc::new(
-            rune_code::memory_tools::RememberPreferenceTool,
-        ))
-        .with_tool_on_all(std::sync::Arc::new(
-            rune_code::memory_tools::RecallMemoryTool,
-        ))
-        .with_tool_on_all(std::sync::Arc::new(rune_code::memory_tools::RecordFixTool))
-        .with_tool_on_all(std::sync::Arc::new(
-            rune_code::memory_tools::RecordFileRelationTool,
-        ))
-        .with_tool_on_all(std::sync::Arc::new(
-            rune_code::notes_tools::ListRuneNotesTool,
-        ))
-        .with_tool_on_all(std::sync::Arc::new(
-            rune_code::notes_tools::ReadRuneNoteTool,
-        ))
-        .with_tool_on_all(std::sync::Arc::new(
-            rune_code::notes_tools::UpsertRuneNoteTool,
-        ))
-        .with_tool_on_all(std::sync::Arc::new(
-            rune_code::notes_tools::SearchRuneNotesTool,
-        ))
-        .with_tool_on_all(std::sync::Arc::new(
-            rune_code::notes_tools::RecallRelatedRuneNotesTool,
-        ));
-
-    if enable_unity_lite {
-        println!(
-            "{}",
-            "Unity-lite editor tools enabled (inspection, validation & logs).".cyan()
-        );
-        orchestrator = orchestrator
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnityInspectSceneTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnityInspectComponentsTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnityFindAssetsTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnityValidateReferencesTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnityReadConsoleLogsTool::new(),
-            ));
-    }
-
-    if enable_unity {
-        println!("{}", "Unity editor tools enabled.".cyan());
-        orchestrator = orchestrator
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnityInspectSceneTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnitySetPropertyTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnityInspectComponentsTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnityAssignReferenceTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnityValidateReferencesTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnityAddComponentTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnityFindAssetsTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnityInstantiatePrefabTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnityCreateScriptableObjectTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnityRefreshAssetDatabaseTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::unity_tools::UnityReadConsoleLogsTool::new(),
-            ))
-    }
-
-    if enable_godot {
-        println!("{}", "Godot editor tools enabled.".cyan());
-        orchestrator = orchestrator
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::godot_tools::GodotInspectSceneTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::godot_tools::GodotInspectNodePropertiesTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::godot_tools::GodotCreateNodeTool::new(),
-            ))
-    }
-
-    if enable_web {
-        println!("{}", "Web utility tools enabled.".cyan());
-        orchestrator = orchestrator
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::web_tools::HttpRequestTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::web_tools::FetchWebPageTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::web_tools::CheckTcpPortTool::new(),
-            ))
-    }
-
-    if enable_github {
-        println!("{}", "GitHub integration tools enabled.".cyan());
-        orchestrator = orchestrator
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::github_tools::GitHubIssueTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::github_tools::GitHubPullRequestDiffTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::github_tools::GitHubCreateIssueTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::github_tools::GitHubCreateCommentTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::github_tools::GitHubCreatePullRequestTool::new(),
-            ))
-    }
-
-    if enable_mysql {
-        println!("{}", "MySQL database tools enabled.".cyan());
-        let mysql_url = env::var("MYSQL_URL").ok();
-        orchestrator = orchestrator
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::mysql_tools::MysqlListTablesTool::new(mysql_url.clone()),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::mysql_tools::MysqlDescribeTableTool::new(mysql_url.clone()),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::mysql_tools::MysqlExecuteQueryTool::new(mysql_url),
-            ))
-    }
-
-    if enable_docker {
-        println!("{}", "Docker container tools enabled.".cyan());
-        orchestrator = orchestrator
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::docker_tools::DockerListContainersTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::docker_tools::DockerContainerLogsTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::docker_tools::DockerStartContainerTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::docker_tools::DockerStopContainerTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::docker_tools::DockerListImagesTool::new(),
-            ))
-            .with_tool_on_all(std::sync::Arc::new(
-                rune_code::docker_tools::DockerInspectContainerTool::new(),
-            ))
-    }
-
+    // ── Automations ──
     let mut local_automation_schedulers = Vec::new();
     for automation in config.automations.iter().filter(|automation| {
         automation.enabled
@@ -660,10 +888,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 println!("{}", result.output);
                             }
                             if result.truncated {
-                                println!(
-                                    "{}",
-                                    "Automation output was truncated by Rune.".yellow()
-                                );
+                                println!("{}", "Automation output was truncated by Rune.".yellow());
                             }
                         } else {
                             eprintln!(
@@ -676,9 +901,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             );
                         }
                     }
-                    Err(error) => {
-                        eprintln!("{}", format!("Automation failed: {error}").red());
-                    }
+                    Err(error) => eprintln!("{}", format!("Automation failed: {error}").red()),
                 }
             }
             Ok(false) => println!(
@@ -695,14 +918,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
             ),
         }
     }
-    for automation in config.automations.iter().filter(|automation| {
-        automation.enabled
-            && matches!(
-                automation.trigger,
+
+    macro_rules! is_scheduled_trigger {
+        ($automation:expr) => {
+            matches!(
+                $automation.trigger,
                 rune_code::automation::AutomationTrigger::Interval
                     | rune_code::automation::AutomationTrigger::Scheduled
             )
-    }) {
+        };
+    }
+
+    for automation in config
+        .automations
+        .iter()
+        .filter(|automation| automation.enabled && is_scheduled_trigger!(automation))
+    {
         match automation.validate() {
             Ok(()) => match automation.is_approved(&workspace_root) {
                 Ok(true) => {
@@ -727,12 +958,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         .cyan()
                     );
                     let handle = automation.clone().spawn_scheduler(
-                            workspace_root.clone(),
-                            config.python_interpreter.clone(),
-                            config.python_args.clone(),
-                            config.automation_timeout_seconds,
-                            config.automation_max_output_bytes,
-                        );
+                        workspace_root.clone(),
+                        config.python_interpreter.clone(),
+                        config.python_args.clone(),
+                        config.automation_timeout_seconds,
+                        config.automation_max_output_bytes,
+                    );
                     local_automation_schedulers.push((automation.name.clone(), handle));
                 }
                 Ok(false) => println!(
@@ -754,6 +985,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             ),
         }
     }
+
+    // ── REPL setup ──
     let mut auto_approve = false;
     let mut plan_mode = false;
     let mut pending_automation_context: Option<String> = None;
@@ -809,11 +1042,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 Ok(false) => "not approved / script changed",
                                 Err(_) => "invalid or unavailable",
                             };
-                            let schedule_status = if matches!(
-                                automation.trigger,
-                                rune_code::automation::AutomationTrigger::Interval
-                                    | rune_code::automation::AutomationTrigger::Scheduled
-                            ) {
+                            let schedule_status = if is_scheduled_trigger!(automation) {
                                 if automation.os_schedule_is_installed(&workspace_root) {
                                     "OS schedule installed"
                                 } else {
@@ -825,11 +1054,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             println!(
                                 "{}  [{}; {}; {}; {}]",
                                 automation.name,
-                                if automation.enabled {
-                                    "enabled"
-                                } else {
-                                    "disabled"
-                                },
+                                if automation.enabled { "enabled" } else { "disabled" },
                                 automation.trigger_description(),
                                 approval,
                                 schedule_status
@@ -894,20 +1119,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                         local_automation_schedulers.remove(index).1.abort();
                                     }
                                     println!(
-                                                "{}",
-                                                format!(
-                                                    "Installed Windows Task Scheduler task for '{}'. It will run while Rune is closed when your Windows account is logged on.",
-                                                    automation.name
-                                                )
-                                                .green()
-                                            );
-                                }
-                                Err(error) => {
-                                    eprintln!(
                                         "{}",
-                                        format!("Could not install OS schedule: {error}").red()
-                                    )
+                                        format!(
+                                            "Installed Windows Task Scheduler task for '{}'. It will run while Rune is closed when your Windows account is logged on.",
+                                            automation.name
+                                        )
+                                        .green()
+                                    );
                                 }
+                                Err(error) => eprintln!(
+                                    "{}",
+                                    format!("Could not install OS schedule: {error}").red()
+                                ),
                             },
                             Err(error) => eprintln!(
                                 "{}",
@@ -922,35 +1145,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                         format!("Removed OS schedule for '{}'.", automation.name)
                                             .yellow()
                                     );
-                                    if automation.enabled
-                                            && matches!(
-                                                automation.trigger,
-                                                rune_code::automation::AutomationTrigger::Interval
-                                                    | rune_code::automation::AutomationTrigger::Scheduled
-                                            )
-                                        {
-                                            match automation.is_approved(&workspace_root) {
-                                                Ok(true) => {
-                                                    let handle = automation.clone().spawn_scheduler(
-                                                        workspace_root.clone(),
-                                                        config.python_interpreter.clone(),
-                                                        config.python_args.clone(),
-                                                        config.automation_timeout_seconds,
-                                                        config.automation_max_output_bytes,
-                                                    );
-                                                    local_automation_schedulers
-                                                        .push((automation.name.clone(), handle));
-                                                }
-                                                Ok(false) => {}
-                                                Err(error) => eprintln!(
-                                                    "{}",
-                                                    format!(
-                                                        "Removed OS schedule, but could not restart in-process scheduling: {error}"
-                                                    )
-                                                    .red()
-                                                ),
+                                    if automation.enabled && is_scheduled_trigger!(automation) {
+                                        match automation.is_approved(&workspace_root) {
+                                            Ok(true) => {
+                                                let handle = automation.clone().spawn_scheduler(
+                                                    workspace_root.clone(),
+                                                    config.python_interpreter.clone(),
+                                                    config.python_args.clone(),
+                                                    config.automation_timeout_seconds,
+                                                    config.automation_max_output_bytes,
+                                                );
+                                                local_automation_schedulers
+                                                    .push((automation.name.clone(), handle));
                                             }
+                                            Ok(false) => {}
+                                            Err(error) => eprintln!(
+                                                "{}",
+                                                format!(
+                                                    "Removed OS schedule, but could not restart in-process scheduling: {error}"
+                                                )
+                                                .red()
+                                            ),
                                         }
+                                    }
                                 }
                                 Err(error) => eprintln!(
                                     "{}",
@@ -1041,22 +1258,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 }
 
                 if prompt.eq_ignore_ascii_case("/clear") || prompt.eq_ignore_ascii_case("/reset") {
-                    println!(
-                        "{}",
-                        "Cleared conversation history (multi-agent orchestrator reset).".green()
+                    orchestrator = build_orchestrator(
+                        &current_provider,
+                        &workspace_root,
+                        &config,
+                        multi_agent_mode,
+                        &active_model,
+                        &flags,
+                        false,
                     );
+                    if model_override.is_some() {
+                        orchestrator.set_provider_all(
+                            Arc::clone(&current_provider),
+                            model_override.clone(),
+                        );
+                    }
+                    pending_automation_context = None;
+                    println!("{}", "Conversation history cleared.".green());
                     continue;
                 }
 
                 if prompt.eq_ignore_ascii_case("/undo") {
-                    let undo_result: Result<String, std::io::Error> = (async {
-                        let workspace_root = std::env::current_dir()?;
-                        let executor = rune_code::tools::ToolExecutor::new(workspace_root);
-                        executor.undo_git_checkpoint().await
-                    })
-                    .await;
-
-                    match undo_result {
+                    let executor = rune_code::tools::ToolExecutor::new(workspace_root.clone());
+                    match executor.undo_git_checkpoint().await {
                         Ok(msg) => println!("{}", msg.green()),
                         Err(e) => eprintln!("{}", format!("Failed to undo: {e}").red()),
                     }
@@ -1068,8 +1292,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     println!(
                         "{}",
                         format!(
-                            "Multi-agent mode active with {} agents.",
-                            orchestrator.agent_count()
+                            "Multi-agent mode: {} agent(s). Models: {}",
+                            orchestrator.agent_count(),
+                            orchestrator.get_active_models_summary()
                         )
                         .cyan()
                     );
@@ -1078,8 +1303,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
                 if prompt.eq_ignore_ascii_case("/files") || prompt.eq_ignore_ascii_case("/tree") {
                     let agent = rune_code::api::Agent::with_provider_and_read_exclusions(
-                        Arc::clone(&default_provider),
-                        gemini_model.clone(),
+                        Arc::clone(&current_provider),
+                        active_model.clone(),
                         workspace_root.clone(),
                         config.excluded_read_paths.clone(),
                     );
@@ -1109,6 +1334,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     println!("{}", "Execute mode ENABLED. Rune is now ready to execute tools and carry out tasks.".green().bold());
                     continue;
                 }
+
                 if prompt.eq_ignore_ascii_case("/auto") || prompt.starts_with("/auto ") {
                     let parts: Vec<&str> = prompt.split_whitespace().collect();
                     if parts.len() > 1 {
@@ -1121,19 +1347,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 auto_approve = false;
                                 println!("{}", "Auto-approve mode DISABLED.".yellow());
                             }
-                            _ => {
-                                println!("Usage: /auto [on|off]");
-                            }
+                            _ => println!("Usage: /auto [on|off]"),
                         }
                     } else {
                         auto_approve = !auto_approve;
                         println!(
                             "Auto-approve mode is now: {}",
-                            if auto_approve {
-                                "ENABLED".green()
-                            } else {
-                                "DISABLED".yellow()
-                            }
+                            if auto_approve { "ENABLED".green() } else { "DISABLED".yellow() }
                         );
                     }
                     continue;
@@ -1144,9 +1364,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     if parts.len() > 1 {
                         let new_model = parts[1].to_string();
                         orchestrator.set_model_all(new_model.clone());
+                        model_override = Some(new_model.clone());
                         println!(
                             "{}",
-                            format!("Active model updated to: {}", new_model).green()
+                            format!("Active model updated to: {new_model}").green()
                         );
                     } else {
                         println!(
@@ -1161,169 +1382,51 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     continue;
                 }
 
-                if prompt.starts_with("/provider") {
+                if prompt.eq_ignore_ascii_case("/provider") || prompt.starts_with("/provider ") {
                     let parts: Vec<&str> = prompt.split_whitespace().collect();
                     if parts.len() > 1 {
-                        let provider_arg = parts[1].to_lowercase();
-                        let model_arg = parts.get(2).map(|s| s.to_string());
-
-                        let (new_provider, _): (Arc<dyn LLMProvider>, String) = match provider_arg
-                            .as_str()
-                        {
-                            "gemini" => {
-                                let key = config.gemini_api_key.clone().unwrap_or_else(|| {
-                                    env::var("GEMINI_API_KEY").unwrap_or_default()
-                                });
-                                let model =
-                                    model_arg.clone().unwrap_or_else(|| gemini_model.clone());
-                                if config.enable_gemini_cascade {
-                                    let cascade_models =
-                                        config.gemini_cascade_models.clone().unwrap_or_else(|| {
-                                            vec![
-                                                model.clone(),
-                                                "gemini-2.5-flash".to_string(),
-                                                "gemini-3.5-flash-lite".to_string(),
-                                            ]
-                                        });
-                                    (
-                                        Arc::new(
-                                            rune_code::api::GeminiCascadingProvider::new(
-                                                key,
-                                                cascade_models,
-                                            )
-                                            .with_request_limits(
-                                                std::time::Duration::from_millis(
-                                                    config.gemini_min_request_interval_ms,
-                                                ),
-                                                config.gemini_max_input_tokens_per_minute,
-                                            ),
-                                        ),
-                                        model,
-                                    )
-                                } else {
-                                    (
-                                        Arc::new(
-                                            rune_code::api::GeminiProvider::new(key, model.clone())
-                                                .with_request_limits(
-                                                    std::time::Duration::from_millis(
-                                                        config.gemini_min_request_interval_ms,
-                                                    ),
-                                                    config.gemini_max_input_tokens_per_minute,
-                                                ),
-                                        ),
-                                        model,
-                                    )
-                                }
-                            }
-                            "openai" => {
-                                let key = config.openai_api_key.clone().unwrap_or_else(|| {
-                                    env::var("OPENAI_API_KEY").unwrap_or_default()
-                                });
-                                let model =
-                                    model_arg.clone().unwrap_or_else(|| openai_model.clone());
-                                (
-                                    Arc::new(
-                                        rune_code::api::OpenAIProvider::new(key, model.clone())
-                                            .with_reasoning_effort("none"),
-                                    ),
-                                    model,
+                        let name = parts[1].to_lowercase();
+                        if !PROVIDERS.contains(&name.as_str()) {
+                            println!(
+                                "{}",
+                                format!(
+                                    "Unknown provider '{}'. Supported: {}",
+                                    parts[1],
+                                    PROVIDERS.join(", ")
                                 )
-                            }
-                            "groq" => {
-                                let key = config.groq_api_key.clone().unwrap_or_else(|| {
-                                    env::var("GROQ_API_KEY").unwrap_or_default()
-                                });
-                                let model = model_arg.clone().unwrap_or_else(|| groq_model.clone());
-                                (
-                                    Arc::new(rune_code::api::GroqProvider::new(key, model.clone())),
-                                    model,
-                                )
-                            }
-                            "openrouter" => {
-                                let key = config.openrouter_api_key.clone().unwrap_or_else(|| {
-                                    env::var("OPENROUTER_API_KEY").unwrap_or_default()
-                                });
-                                let model = model_arg
-                                    .clone()
-                                    .unwrap_or_else(|| openrouter_model.clone());
-                                (
-                                    Arc::new(rune_code::api::OpenRouterProvider::new(
-                                        key,
-                                        model.clone(),
-                                    )),
-                                    model,
-                                )
-                            }
-                            "anthropic" => {
-                                let key = config.anthropic_api_key.clone().unwrap_or_else(|| {
-                                    env::var("ANTHROPIC_API_KEY").unwrap_or_default()
-                                });
-                                let model =
-                                    model_arg.clone().unwrap_or_else(|| anthropic_model.clone());
-                                (
-                                    Arc::new(
-                                        rune_code::api::OpenAIProvider::new(key, model.clone())
-                                            .with_reasoning_effort("none"),
-                                    ),
-                                    model,
-                                )
-                            }
-                            "ollama" => {
-                                let _base_url = config
-                                    .ollama_base_url
-                                    .as_deref()
-                                    .unwrap_or("http://localhost:11434");
-                                let model = model_arg.clone().unwrap_or_else(|| {
-                                    config
-                                        .ollama_model
-                                        .clone()
-                                        .unwrap_or_else(|| "llama3".to_string())
-                                });
-                                (
-                                    Arc::new(
-                                        rune_code::api::OpenAIProvider::new(
-                                            "ollama-local".into(),
-                                            model.clone(),
-                                        )
-                                        .with_reasoning_effort("none"),
-                                    ),
-                                    model,
-                                )
-                            }
-                            "lmstudio" => {
-                                let _base_url = config
-                                    .lm_studio_base_url
-                                    .as_deref()
-                                    .unwrap_or("http://localhost:1234/v1");
-                                let model = model_arg.clone().unwrap_or_else(|| {
-                                    config
-                                        .lm_studio_model
-                                        .clone()
-                                        .unwrap_or_else(|| "local-model".to_string())
-                                });
-                                (
-                                    Arc::new(
-                                        rune_code::api::OpenAIProvider::new(
-                                            "lm-studio-local".into(),
-                                            model.clone(),
-                                        )
-                                        .with_reasoning_effort("none"),
-                                    ),
-                                    model,
-                                )
-                            }
-                            _ => {
-                                println!("{}", format!("Unknown provider '{}'. Supported: gemini, openai, groq, openrouter, anthropic, ollama, lmstudio", parts[1]).red());
-                                continue;
-                            }
+                                .red()
+                            );
+                            continue;
+                        }
+                        let needs_key = !matches!(name.as_str(), "ollama" | "lmstudio");
+                        if needs_key && api_key(&config, &name).is_empty() {
+                            println!(
+                                "{}",
+                                format!("No API key found for '{name}' (rune.toml or environment).")
+                                    .red()
+                            );
+                            continue;
+                        }
+                        let model = parts
+                            .get(2)
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| default_model(&config, &name));
+                        let Some(new_provider) = build_provider(&config, &name, &model, true)
+                        else {
+                            continue;
                         };
 
-                        orchestrator.set_provider_all(new_provider, model_arg);
+                        // Always set the model together with the provider so the old
+                        // provider's model name is never sent to the new API.
+                        orchestrator.set_provider_all(Arc::clone(&new_provider), Some(model.clone()));
+                        current_provider = new_provider;
+                        active_model = model.clone();
+                        model_override = Some(model);
                         println!(
                             "{}",
                             format!(
                                 "Switched provider to '{}' (active models: {})",
-                                provider_arg,
+                                name,
                                 orchestrator.get_active_models_summary()
                             )
                             .green()
@@ -1339,7 +1442,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         );
                         println!(
                             "{}",
-                            "Usage: /provider [gemini|openai|groq|openrouter|anthropic|ollama|lmstudio] [model]"
+                            format!("Usage: /provider [{}] [model]", PROVIDERS.join("|"))
                                 .bright_black()
                         );
                     }
@@ -1349,290 +1452,34 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 if prompt.starts_with("/save") || prompt.starts_with("/load") {
                     println!(
                         "{}",
-                        "Command handled by multi-agent orchestrator setup.".cyan()
+                        "/save and /load are not wired to the multi-agent orchestrator yet."
+                            .yellow()
                     );
                     continue;
                 }
 
                 if prompt.eq_ignore_ascii_case("/tools") {
                     println!("{}", "AVAILABLE TOOLS:".cyan().bold());
-                    println!(
-                        "  - {:<18} : List files and directories in a given path",
-                        "list_files".green()
-                    );
-                    println!(
-                        "  - {:<18} : Read the full text content of a file",
-                        "read_file".green()
-                    );
-                    println!(
-                        "  - {:<18} : Write or overwrite content to a file (requires confirmation)",
-                        "write_file".green()
-                    );
-                    println!(
-                        "  - {:<18} : Surgical search-and-replace patch on a file (requires confirmation)",
-                        "patch_file".green()
-                    );
-                    println!(
-                        "  - {:<18} : Instant BM25 code search via cix binary",
-                        "search_code".green()
-                    );
-                    println!(
-                        "  - {:<18} : Run a single shell command (requires confirmation)",
-                        "execute_commands".green()
-                    );
-                    println!(
-                        "  - {:<18} : Run a batch of sequential shell commands (requires confirmation)",
-                        "execute_batch".green()
-                    );
-                    println!(
-                        "  - {:<18} : Check the current git status of the repository",
-                        "git_status".green()
-                    );
-                    println!(
-                        "  - {:<18} : Show changes in working tree or file path",
-                        "git_diff".green()
-                    );
-                    println!(
-                        "  - {:<18} : Stage all changes and create a git commit (requires confirmation)",
-                        "git_commit".green()
-                    );
-                    println!(
-                        "  - {:<18} : Undo the last file mutation via git stash checkpoint",
-                        "undo_git_checkpoint".green()
-                    );
-                    println!(
-                        "  - {:<18} : Read GitHub issue details & comments (with --github)",
-                        "github_read_issue".green()
-                    );
-                    println!(
-                        "  - {:<18} : Fetch unified git diff of a GitHub PR for review (with --github)",
-                        "github_read_pr_diff".green()
-                    );
-                    println!(
-                        "  - {:<18} : Create a new GitHub issue (requires confirmation) (with --github)",
-                        "github_create_issue".green()
-                    );
-                    println!(
-                        "  - {:<18} : Post a comment on a GitHub issue or PR (requires confirmation) (with --github)",
-                        "github_create_comment".green()
-                    );
-                    println!(
-                        "  - {:<18} : Create a new GitHub pull request (requires confirmation) (with --github)",
-                        "github_create_pull_request".green()
-                    );
-                    println!(
-                        "  - {:<18} : List all tables in XAMPP MySQL database (with --mysql)",
-                        "mysql_list_tables".green()
-                    );
-                    println!(
-                        "  - {:<18} : Describe schema and columns of a MySQL table (with --mysql)",
-                        "mysql_describe_table".green()
-                    );
-                    println!(
-                        "  - {:<18} : Execute SQL queries against MySQL database (with --mysql)",
-                        "mysql_execute_query".green()
-                    );
-                    println!(
-                        "  - {:<18} : List Docker containers using docker ps (with --docker)",
-                        "docker_list_containers".green()
-                    );
-                    println!(
-                        "  - {:<18} : Fetch container logs using docker logs (with --docker)",
-                        "docker_container_logs".green()
-                    );
-                    println!(
-                        "  - {:<18} : Start a stopped Docker container (requires confirmation) (with --docker)",
-                        "docker_start_container".green()
-                    );
-                    println!(
-                        "  - {:<18} : Stop a running Docker container (requires confirmation) (with --docker)",
-                        "docker_stop_container".green()
-                    );
-                    println!(
-                        "  - {:<18} : List local Docker images (with --docker)",
-                        "docker_list_images".green()
-                    );
-                    println!(
-                        "  - {:<18} : Inspect container configuration and state (with --docker)",
-                        "docker_inspect_container".green()
-                    );
-                    println!(
-                        "  - {:<18} : Inspect active Godot scene hierarchy (with --godot)",
-                        "godot_inspect_scene".green()
-                    );
-                    println!(
-                        "  - {:<18} : Inspect Godot node properties (with --godot)",
-                        "godot_inspect_node_properties".green()
-                    );
-                    println!(
-                        "  - {:<18} : Create a new Godot node (requires confirmation) (with --godot)",
-                        "godot_create_node".green()
-                    );
+                    for (name, desc) in TOOL_LIST {
+                        println!("  - {} : {}", format!("{name:<30}").green(), desc);
+                    }
                     continue;
                 }
 
-                if prompt.eq_ignore_ascii_case("/config") || prompt.starts_with("/config ") {
-                    let target_path = std::path::Path::new("rune.toml");
+                if prompt.eq_ignore_ascii_case("/config") {
+                    run_config_wizard();
+                    continue;
+                }
 
-                    println!(
-                        "{}",
-                        "=== Rune Configuration Editor (/config) ===".cyan().bold()
-                    );
-                    println!("Current rune.toml path: {}", target_path.display());
-                    println!(
-                        "You can update settings interactively. Press Enter to keep current value."
-                    );
-
-                    // Helper closure for prompting
-                    let prompt_field = |label: &str, current_val: &str| -> String {
-                        print!(
-                            "  {} [{}] : ",
-                            label,
-                            if current_val.is_empty() {
-                                "(empty)"
-                            } else {
-                                current_val
-                            }
-                        );
-                        use std::io::Write;
-                        std::io::stdout().flush().unwrap();
-                        let mut input = String::new();
-                        std::io::stdin().read_line(&mut input).unwrap();
-                        let val = input.trim();
-                        if val.is_empty() {
-                            current_val.to_string()
-                        } else {
-                            val.to_string()
-                        }
-                    };
-
-                    // Parse existing config or extract values simply
-                    let current_provider = config
-                        .provider
-                        .clone()
-                        .unwrap_or_else(|| "gemini".to_string());
-                    let current_gemini_key = config.gemini_api_key.clone().unwrap_or_default();
-                    let current_gemini_model = config
-                        .gemini_model
-                        .clone()
-                        .unwrap_or_else(|| "gemini-3.5-flash-lite".to_string());
-                    let current_openai_key = config.openai_api_key.clone().unwrap_or_default();
-                    let current_openai_model = config
-                        .openai_model
-                        .clone()
-                        .unwrap_or_else(|| "gpt-5.6-luna".to_string());
-                    let current_groq_key = config.groq_api_key.clone().unwrap_or_default();
-                    let current_groq_model = config
-                        .groq_model
-                        .clone()
-                        .unwrap_or_else(|| "openai/gpt-oss-120b".to_string());
-                    let current_openrouter_key =
-                        config.openrouter_api_key.clone().unwrap_or_default();
-                    let current_openrouter_model = config
-                        .openrouter_model
-                        .clone()
-                        .unwrap_or_else(|| "openai/gpt-4o-mini".to_string());
-                    let current_anthropic_key =
-                        config.anthropic_api_key.clone().unwrap_or_default();
-                    let current_anthropic_model = config
-                        .anthropic_model
-                        .clone()
-                        .unwrap_or_else(|| "claude-3-5-sonnet".to_string());
-                    let current_mysql_url = config.mysql_url.clone().unwrap_or_default();
-
-                    println!("\n[1/4] Provider & API Keys:");
-                    let new_provider = prompt_field(
-                        "Default Provider (gemini|openai|groq|openrouter|anthropic|ollama|lmstudio)",
-                        &current_provider,
-                    );
-                    let new_gemini_key = prompt_field("Gemini API Key", &current_gemini_key);
-                    let new_openai_key = prompt_field("OpenAI API Key", &current_openai_key);
-                    let new_groq_key = prompt_field("Groq API Key", &current_groq_key);
-                    let new_openrouter_key =
-                        prompt_field("OpenRouter API Key", &current_openrouter_key);
-                    let new_anthropic_key =
-                        prompt_field("Anthropic API Key", &current_anthropic_key);
-
-                    println!("\n[2/4] Models:");
-                    let new_gemini_model = prompt_field("Gemini Model", &current_gemini_model);
-                    let new_openai_model = prompt_field("OpenAI Model", &current_openai_model);
-                    let new_groq_model = prompt_field("Groq Model", &current_groq_model);
-                    let new_openrouter_model =
-                        prompt_field("OpenRouter Model", &current_openrouter_model);
-                    let new_anthropic_model =
-                        prompt_field("Anthropic Model", &current_anthropic_model);
-
-                    println!("\n[3/4] Database & Local Endpoints:");
-                    let new_mysql_url = prompt_field("MySQL URL (optional)", &current_mysql_url);
-
-                    // Rebuild TOML content
-                    let config_content = format!(
-                        r#"# Rune Configuration (`rune.toml`)
-# Updated via /config wizard
-
-provider = "{new_provider}"
-
-# API Keys
-gemini_api_key = "{new_gemini_key}"
-openai_api_key = "{new_openai_key}"
-groq_api_key = "{new_groq_key}"
-openrouter_api_key = "{new_openrouter_key}"
-anthropic_api_key = "{new_anthropic_key}"
-
-# Model Choices
-gemini_model = "{new_gemini_model}"
-openai_model = "{new_openai_model}"
-groq_model = "{new_groq_model}"
-openrouter_model = "{new_openrouter_model}"
-anthropic_model = "{new_anthropic_model}"
-
-# Local Endpoints (Ollama / LM Studio)
-ollama_base_url = "http://localhost:11434"
-ollama_model = "llama3"
-
-lm_studio_base_url = "http://localhost:1234/v1"
-lm_studio_model = "local-model"
-
-# Multi-Agent Role Model Overrides
-architect_model = "{new_gemini_model}"
-coder_model = "{new_openai_model}"
-
-# Database
-mysql_url = "{new_mysql_url}"
-"#
-                    );
-
-                    match std::fs::write(target_path, config_content) {
-                        Ok(_) => {
-                            println!(
-                                "{}",
-                                format!(
-                                    "Successfully updated rune.toml at {}",
-                                    target_path.display()
-                                )
-                                .green()
-                                .bold()
-                            );
-                            println!(
-                                "{}",
-                                "Restart Rune or use /provider to apply changes.".cyan()
-                            );
-                        }
-                        Err(e) => {
-                            eprintln!("{}", format!("Failed to write rune.toml: {e}").red());
-                        }
-                    }
+                if prompt.eq_ignore_ascii_case("/init") {
+                    run_init_wizard();
                     continue;
                 }
 
                 if prompt.eq_ignore_ascii_case("/render") || prompt.starts_with("/render ") {
                     use rune_code::tools::AgentTool;
                     let parts: Vec<&str> = prompt.split_whitespace().collect();
-                    let output_path = if parts.len() > 1 {
-                        parts[1]
-                    } else {
-                        "rune_notes.html"
-                    };
+                    let output_path = parts.get(1).copied().unwrap_or("rune_notes.html");
                     let tool = rune_code::notes_tools::RenderRuneNotesTool;
                     let result: String = tool
                         .execute(serde_json::json!({ "output_path": output_path }))
@@ -1641,264 +1488,11 @@ mysql_url = "{new_mysql_url}"
                     continue;
                 }
 
-                if prompt.eq_ignore_ascii_case("/init") || prompt.starts_with("/init ") {
-                    let target_path = std::path::Path::new("rune.toml");
-                    if target_path.exists() {
-                        println!(
-                            "{}",
-                            "rune.toml already exists in the current directory. Overwrite? (y/N): "
-                                .yellow()
-                        );
-                        let mut confirm = String::new();
-                        if std::io::stdin().read_line(&mut confirm).is_err()
-                            || !confirm.trim().eq_ignore_ascii_case("y")
-                        {
-                            println!("{}", "Cancelled rune.toml initialization.".yellow());
-                            continue;
-                        }
-                    }
-
-                    println!(
-                        "{}",
-                        "=== Rune Configuration Wizard (/init) ===".cyan().bold()
-                    );
-                    println!("Choose default provider:");
-                    println!("  1) gemini (Google Gemini API)");
-                    println!("  2) openai (OpenAI GPT API)");
-                    println!("  3) groq (Groq API)");
-                    println!("  4) anthropic (Anthropic Claude API)");
-                    println!("  5) ollama (Local Ollama)");
-                    println!("  6) lmstudio (Local LM Studio)");
-                    println!("  7) openrouter (OpenRouter API)");
-                    print!("Enter choice [1-7, default: 1]: ");
-                    use std::io::Write;
-                    std::io::stdout().flush().unwrap();
-
-                    let mut choice_input = String::new();
-                    std::io::stdin().read_line(&mut choice_input).unwrap();
-                    let choice = choice_input.trim();
-
-                    let (provider, def_model) = match choice {
-                        "2" | "openai" => ("openai", "gpt-5.6-luna"),
-                        "3" | "groq" => ("groq", "openai/gpt-oss-120b"),
-                        "4" | "anthropic" => ("anthropic", "claude-3-5-sonnet"),
-                        "5" | "ollama" => ("ollama", "llama3"),
-                        "6" | "lmstudio" => ("lmstudio", "local-model"),
-                        "7" | "openrouter" => ("openrouter", "openai/gpt-4o-mini"),
-                        _ => ("gemini", "gemini-3.5-flash-lite"),
-                    };
-
-                    println!("Enter API key / endpoint for provider '{}':", provider);
-                    let mut api_key_or_url = String::new();
-                    if provider == "ollama" {
-                        print!("Ollama base URL [http://localhost:11434]: ");
-                        std::io::stdout().flush().unwrap();
-                        std::io::stdin().read_line(&mut api_key_or_url).unwrap();
-                        if api_key_or_url.trim().is_empty() {
-                            api_key_or_url = "http://localhost:11434".to_string();
-                        }
-                    } else if provider == "lmstudio" {
-                        print!("LM Studio base URL [http://localhost:1234/v1]: ");
-                        std::io::stdout().flush().unwrap();
-                        std::io::stdin().read_line(&mut api_key_or_url).unwrap();
-                        if api_key_or_url.trim().is_empty() {
-                            api_key_or_url = "http://localhost:1234/v1".to_string();
-                        }
-                    } else {
-                        print!("API Key (leave blank to use environment variable): ");
-                        std::io::stdout().flush().unwrap();
-                        std::io::stdin().read_line(&mut api_key_or_url).unwrap();
-                    }
-                    let key_val = api_key_or_url.trim();
-
-                    print!("Model name [{def_model}]: ");
-                    std::io::stdout().flush().unwrap();
-                    let mut model_input = String::new();
-                    std::io::stdin().read_line(&mut model_input).unwrap();
-                    let model_val = model_input.trim();
-                    let chosen_model = if model_val.is_empty() {
-                        def_model
-                    } else {
-                        model_val
-                    };
-
-                    let mut toml_content = format!(
-                        r#"# Rune Configuration (`rune.toml`)
-# Generated by Rune Interactive Setup (/init)
-
-provider = "{provider}"
-
-# API Keys
-gemini_api_key = "{}"
-openai_api_key = "{}"
-groq_api_key = "{}"
-openrouter_api_key = "{}"
-anthropic_api_key = "{}"
-
-# Model Choices
-gemini_model = "gemini-3.5-flash-lite"
-openai_model = "gpt-5.6-luna"
-groq_model = "openai/gpt-oss-120b"
-openrouter_model = "openai/gpt-4o-mini"
-anthropic_model = "claude-3-5-sonnet"
-
-# Local Endpoints (Ollama / LM Studio)
-ollama_base_url = "http://localhost:11434"
-ollama_model = "llama3"
-
-lm_studio_base_url = "http://localhost:1234/v1"
-lm_studio_model = "local-model"
-
-# Multi-Agent Role Model Overrides
-architect_model = "gemini-3.5-flash-lite"
-coder_model = "gpt-5.6-luna"
-"#,
-                        if provider == "gemini" { key_val } else { "" },
-                        if provider == "openai" { key_val } else { "" },
-                        if provider == "groq" { key_val } else { "" },
-                        if provider == "openrouter" {
-                            key_val
-                        } else {
-                            ""
-                        },
-                        if provider == "anthropic" { key_val } else { "" }
-                    );
-
-                    if provider == "ollama" {
-                        toml_content = toml_content
-                            .replace(
-                                r#"ollama_base_url = "http://localhost:11434""#,
-                                &format!(r#"ollama_base_url = "{}""#, key_val),
-                            )
-                            .replace(
-                                r#"ollama_model = "llama3""#,
-                                &format!(r#"ollama_model = "{}""#, chosen_model),
-                            );
-                    } else if provider == "lmstudio" {
-                        toml_content = toml_content
-                            .replace(
-                                r#"lm_studio_base_url = "http://localhost:1234/v1""#,
-                                &format!(r#"lm_studio_base_url = "{}""#, key_val),
-                            )
-                            .replace(
-                                r#"lm_studio_model = "local-model""#,
-                                &format!(r#"lm_studio_model = "{}""#, chosen_model),
-                            );
-                    } else if provider == "gemini" {
-                        toml_content = toml_content.replace(
-                            r#"gemini_model = "gemini-3.5-flash-lite""#,
-                            &format!(r#"gemini_model = "{}""#, chosen_model),
-                        );
-                    } else if provider == "openai" {
-                        toml_content = toml_content.replace(
-                            r#"openai_model = "gpt-5.6-luna""#,
-                            &format!(r#"openai_model = "{}""#, chosen_model),
-                        );
-                    } else if provider == "groq" {
-                        toml_content = toml_content.replace(
-                            r#"groq_model = "openai/gpt-oss-120b""#,
-                            &format!(r#"groq_model = "{}""#, chosen_model),
-                        );
-                    } else if provider == "openrouter" {
-                        toml_content = toml_content.replace(
-                            r#"openrouter_model = "openai/gpt-4o-mini""#,
-                            &format!(r#"openrouter_model = "{}""#, chosen_model),
-                        );
-                    } else if provider == "anthropic" {
-                        toml_content = toml_content.replace(
-                            r#"anthropic_model = "claude-3-5-sonnet""#,
-                            &format!(r#"anthropic_model = "{}""#, chosen_model),
-                        );
-                    }
-
-                    match std::fs::write(target_path, toml_content) {
-                        Ok(_) => {
-                            println!(
-                                "{}",
-                                format!(
-                                    "Successfully generated rune.toml at {}",
-                                    target_path.display()
-                                )
-                                .green()
-                                .bold()
-                            );
-                            println!("{}", "You can now restart Rune or use /provider to load the new configuration.".cyan());
-                        }
-                        Err(e) => {
-                            eprintln!("{}", format!("Failed to write rune.toml: {e}").red());
-                        }
-                    }
-                    continue;
-                }
-
                 if prompt.eq_ignore_ascii_case("/help") {
                     println!("{}", "AVAILABLE COMMANDS:".cyan().bold());
-                    println!("  - {:<22} : Show this help message", "/help".green());
-                    println!(
-                        "  - {:<22} : List available tools the agent can use",
-                        "/tools".green()
-                    );
-                    println!(
-                        "  - {:<22} : Show conversation context stats (tokens/chars)",
-                        "/context".green()
-                    );
-                    println!(
-                        "  - {:<22} : Print the repository file tree",
-                        "/files".green()
-                    );
-                    println!(
-                        "  - {:<22} : Toggle or set auto-approve mode (/auto on|off)",
-                        "/auto".green()
-                    );
-                    println!(
-                        "  - {:<22} : Enable planning mode for step-by-step proposals (/plan [task])",
-                        "/plan".green()
-                    );
-                    println!(
-                        "  - {:<22} : Enable execution mode to carry out plans and tool calls",
-                        "/execute".green()
-                    );
-                    println!(
-                        "  - {:<22} : Switch or view LLM provider (/provider [gemini|openai|groq|openrouter] [model])",
-                        "/provider".green()
-                    );
-                    println!(
-                        "  - {:<22} : Render all rune-notes into an HTML knowledge graph",
-                        "/render [file]".green()
-                    );
-                    println!(
-                        "  - {:<22} : Interactively setup or generate rune.toml configuration",
-                        "/init".green()
-                    );
-                    println!(
-                        "  - {:<22} : Interactively view and edit rune.toml configuration",
-                        "/config".green()
-                    );
-                    println!(
-                        "  - {:<22} : View or switch model (/model [name])",
-                        "/model".green()
-                    );
-                    println!(
-                        "  - {:<22} : Save session history to JSON file",
-                        "/save [file]".green()
-                    );
-                    println!(
-                        "  - {:<22} : Load session history from JSON file",
-                        "/load [file]".green()
-                    );
-                    println!(
-                        "  - {:<22} : Clear the conversation history",
-                        "/clear or /reset".green()
-                    );
-                    println!("  - {:<22} : Exit the application", "exit or quit".green());
-                    println!(
-                        "  - {:<22} : List configured automations",
-                        "/automations".green()
-                    );
-                    println!(
-                        "  - {:<22} : Run, approve, revoke, or schedule an automation",
-                        "/automation".green()
-                    );
+                    for (cmd, desc) in HELP_LIST {
+                        println!("  - {} : {}", format!("{cmd:<26}").green(), desc);
+                    }
                     continue;
                 }
 

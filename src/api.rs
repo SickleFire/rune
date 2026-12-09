@@ -152,6 +152,60 @@ pub struct GeminiCascadingProvider {
     request_limiter: GeminiRequestLimiter,
 }
 
+#[async_trait]
+impl LLMProvider for GeminiCascadingProvider {
+    async fn complete(
+        &self,
+        history: &[CanonicalMessage],
+        tools: &[FunctionDeclaration],
+        model: &str,
+        on_text: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<ProviderResponse, Box<dyn std::error::Error + Send + Sync>> {
+        let candidates: Vec<String> = if self.models.is_empty() {
+            if model.trim().is_empty() {
+                vec!["gemini-3.5-flash-lite".to_string()]
+            } else {
+                vec![model.to_string()]
+            }
+        } else {
+            self.models.clone()
+        };
+
+        let mut last_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+
+        for (idx, candidate_model) in candidates.iter().enumerate() {
+            let provider = GeminiProvider {
+                client: self.client.clone(),
+                api_key: self.api_key.clone(),
+                model: candidate_model.clone(),
+                request_limiter: GeminiRequestLimiter {
+                    minimum_interval: self.request_limiter.minimum_interval,
+                    max_input_tokens_per_minute: self.request_limiter.max_input_tokens_per_minute,
+                    state: tokio::sync::Mutex::new(GeminiRequestState {
+                        last_dispatch: None,
+                        recent_input_tokens: VecDeque::new(),
+                    }),
+                },
+            };
+
+            match provider.complete(history, tools, candidate_model, on_text).await {
+                Ok(resp) => return Ok(resp),
+                Err(err) => {
+                    if idx + 1 < candidates.len() {
+                        eprintln!(
+                            "\n[Rune: Cascade model '{candidate_model}' failed ({err}); falling back to '{}'...]",
+                            candidates[idx + 1]
+                        );
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| "GeminiCascadingProvider had no models to try".into()))
+    }
+}
+
 impl GeminiCascadingProvider {
     pub fn new(api_key: String, models: Vec<String>) -> Self {
         let _primary_model = models
