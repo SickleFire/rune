@@ -105,15 +105,19 @@ struct GeminiPart {
 #[derive(Deserialize, Debug)]
 struct GeminiResponse {
     candidates: Option<Vec<GeminiCandidate>>,
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
 struct GeminiCandidate {
-    content: GeminiResponseContent,
+    content: Option<GeminiResponseContent>,
+    #[serde(rename = "finishReason")]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
 struct GeminiResponseContent {
+    #[serde(default)]
     parts: Vec<GeminiPart>,
 }
 
@@ -353,10 +357,12 @@ impl GeminiProvider {
                             thought_signature: tc.thought_signature.clone(),
                         });
                     }
-                    out.push(GeminiContent {
-                        role: Some("model".into()),
-                        parts,
-                    });
+                    if !parts.is_empty() {
+                        out.push(GeminiContent {
+                            role: Some("model".into()),
+                            parts,
+                        });
+                    }
                     i += 1;
                 }
                 CanonicalMessage::ToolResult(_) => {
@@ -385,56 +391,6 @@ impl GeminiProvider {
             }
         }
         out
-    }
-}
-
-#[async_trait]
-impl LLMProvider for GeminiCascadingProvider {
-    async fn complete(
-        &self,
-        history: &[CanonicalMessage],
-        tools: &[FunctionDeclaration],
-        _model: &str,
-        on_text: &(dyn Fn(String) + Send + Sync),
-    ) -> Result<ProviderResponse, Box<dyn std::error::Error + Send + Sync>> {
-        let models = if self.models.is_empty() {
-            vec!["gemini-3.5-flash-lite".to_string()]
-        } else {
-            self.models.clone()
-        };
-
-        let mut last_err = None;
-        for (idx, model_name) in models.iter().enumerate() {
-            let provider = GeminiProvider {
-                client: self.client.clone(),
-                api_key: self.api_key.clone(),
-                model: model_name.clone(),
-                request_limiter: GeminiRequestLimiter::new(
-                    self.request_limiter.minimum_interval,
-                    self.request_limiter.max_input_tokens_per_minute,
-                ),
-            };
-
-            println!(
-                "[Gemini Cascading] Attempting completion with model '{}' ({}/{})",
-                model_name,
-                idx + 1,
-                models.len()
-            );
-            match provider.complete(history, tools, model_name, on_text).await {
-                Ok(resp) => return Ok(resp),
-                Err(e) => {
-                    let err_str = e.to_string();
-                    println!(
-                        "[Gemini Cascading] Model '{}' failed: {}. Falling back...",
-                        model_name, err_str
-                    );
-                    last_err = Some(e);
-                }
-            }
-        }
-
-        Err(last_err.unwrap_or_else(|| "All Gemini cascading models failed".into()))
     }
 }
 
@@ -526,6 +482,7 @@ impl LLMProvider for GeminiProvider {
             let mut wire_buf = String::new();
             let mut call_counter = 0usize;
             let mut stream_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+            let mut finish_reason: Option<String> = None;
 
             while let Some(chunk_res) = stream.next().await {
                 let bytes = match chunk_res {
@@ -541,30 +498,40 @@ impl LLMProvider for GeminiProvider {
                     let line = wire_buf[..end].trim().to_string();
                     wire_buf.drain(..=end);
 
-                    if let Some(json) = line.strip_prefix("data: ") {
-                        if let Ok(resp) = serde_json::from_str::<GeminiResponse>(json) {
-                            if let Some(candidate) =
-                                resp.candidates.and_then(|c| c.into_iter().next())
-                            {
-                                for part in candidate.content.parts {
-                                    if let Some(t) = &part.text {
-                                        on_text(t.clone());
-                                        current_text.push_str(t);
-                                    }
-                                    if let Some(call) = part.function_call {
-                                        if !current_tool_calls
-                                            .iter()
-                                            .any(|tc| tc.name == call.name && tc.args == call.args)
-                                        {
-                                            current_tool_calls.push(CanonicalToolCall {
-                                                id: format!("{}_{}", call.name, call_counter),
-                                                name: call.name,
-                                                args: call.args,
-                                                thought_signature: part.thought_signature.clone(),
-                                            });
-                                            call_counter += 1;
-                                        }
-                                    }
+                    let Some(json) = line.strip_prefix("data:").map(str::trim) else {
+                        continue;
+                    };
+                    let resp = match serde_json::from_str::<GeminiResponse>(json) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("\n[Rune: Unparseable Gemini stream event: {e}: {json}]");
+                            continue;
+                        }
+                    };
+                    if let Some(error) = resp.error {
+                        return Err(format!("Gemini API stream error: {error}").into());
+                    }
+                    if let Some(candidate) = resp.candidates.and_then(|c| c.into_iter().next()) {
+                        if candidate.finish_reason.is_some() {
+                            finish_reason = candidate.finish_reason.clone();
+                        }
+                        for part in candidate.content.map(|c| c.parts).unwrap_or_default() {
+                            if let Some(t) = &part.text {
+                                on_text(t.clone());
+                                current_text.push_str(t);
+                            }
+                            if let Some(call) = part.function_call {
+                                if !current_tool_calls
+                                    .iter()
+                                    .any(|tc| tc.name == call.name && tc.args == call.args)
+                                {
+                                    current_tool_calls.push(CanonicalToolCall {
+                                        id: format!("{}_{}", call.name, call_counter),
+                                        name: call.name,
+                                        args: call.args,
+                                        thought_signature: part.thought_signature.clone(),
+                                    });
+                                    call_counter += 1;
                                 }
                             }
                         }
@@ -590,6 +557,23 @@ impl LLMProvider for GeminiProvider {
                 } else {
                     return Err(format!("Gemini API stream dropped mid-response: {e}").into());
                 }
+            }
+
+            // Empty output (e.g. finishReason MALFORMED_FUNCTION_CALL): retry instead of
+            // recording an empty turn.
+            if current_text.is_empty() && current_tool_calls.is_empty() {
+                if attempt >= 3 {
+                    return Err(format!(
+                        "Gemini returned an empty response after {attempt} attempts (finishReason: {finish_reason:?}). \
+                         If this is MALFORMED_FUNCTION_CALL, the patch was probably too large; ask for a smaller one."
+                    )
+                    .into());
+                }
+                eprintln!(
+                    "\n[Rune: Empty Gemini response (finishReason: {finish_reason:?}). Retrying (attempt {attempt}/3)...]"
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
             }
 
             break (current_text, current_tool_calls);
@@ -949,12 +933,21 @@ impl LLMProvider for OpenAIProvider {
             let tool_calls = accum
                 .into_iter()
                 .filter(|(id, name, _)| !id.is_empty() && !name.is_empty())
-                .map(|(id, name, args_str)| CanonicalToolCall {
-                    id,
-                    name,
-                    args: serde_json::from_str(&args_str)
-                        .unwrap_or(serde_json::Value::Object(Default::default())),
-                    thought_signature: None,
+                .map(|(id, name, args_str)| {
+                    let args = if args_str.trim().is_empty() {
+                        serde_json::Value::Object(Default::default())
+                    } else {
+                        serde_json::from_str(&args_str).unwrap_or_else(|e| {
+                            eprintln!("\n[Rune: invalid/truncated tool args for {name}: {e}]");
+                            serde_json::json!({ "__invalid_arguments": e.to_string() })
+                        })
+                    };
+                    CanonicalToolCall {
+                        id,
+                        name,
+                        args,
+                        thought_signature: None,
+                    }
                 })
                 .collect();
 
@@ -1551,6 +1544,11 @@ impl Agent {
                 }
             };
 
+            if text.is_empty() && tool_calls.is_empty() {
+                eprintln!("[Rune: model returned an empty response; not recording it]");
+                break;
+            }
+
             self.history.push(CanonicalMessage::Assistant {
                 text: if text.is_empty() { None } else { Some(text) },
                 tool_calls: tool_calls.clone(),
@@ -1815,9 +1813,16 @@ impl Agent {
 
         match tc.name.as_str() {
             "patch_file" => {
-                let path = tc.args["path"].as_str().unwrap_or("");
-                let search = tc.args["search"].as_str().unwrap_or("");
-                let replace = tc.args["replace"].as_str().unwrap_or("");
+                let (Some(path), Some(search), Some(replace)) = (
+                    tc.args["path"].as_str(),
+                    tc.args["search"].as_str(),
+                    tc.args["replace"].as_str(),
+                ) else {
+                    eprintln!("[Rune: patch_file had missing/invalid args: {}]", tc.args);
+                    return "Error: patch_file requires string fields `path`, `search` and `replace`. \
+                            The arguments were missing or truncated; retry with a smaller patch."
+                        .into();
+                };
                 match self
                     .executor
                     .preview_patch(Path::new(path), search, replace)
@@ -1828,13 +1833,22 @@ impl Agent {
                         if !auto_approve && !confirm_execution(tc).await {
                             return "Tool execution rejected by user.".into();
                         }
-                        self.executor
+                        match self
+                            .executor
                             .apply_patch(&safe_path, &old_content, &new_content, sl, rl)
                             .await
-                            .map(|_| "File patched successfully.".into())
-                            .unwrap_or_else(|e| format!("Error applying patch: {e}"))
+                        {
+                            Ok(msg) => msg,
+                            Err(e) => {
+                                eprintln!("[Rune: patch_file apply failed for {path}: {e}]");
+                                format!("Error applying patch: {e}")
+                            }
+                        }
                     }
-                    Err(e) => format!("Error previewing patch: {e}"),
+                    Err(e) => {
+                        eprintln!("[Rune: patch_file preview failed for {path}: {e}]");
+                        format!("Error previewing patch: {e}")
+                    }
                 }
             }
             "write_file" => {

@@ -276,44 +276,93 @@ impl ToolExecutor {
     ) -> Result<(PathBuf, String, String), std::io::Error> {
         let safe_path = self.sanitize_path(path)?;
 
-        self.create_git_checkpoint(&format!("rune: pre-patch checkpoint for {:?}", path))
-            .await;
-
-        let old_content = match tokio::fs::read_to_string(&safe_path).await {
-            Ok(c) => c,
-            Err(e) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("Failed to read file for patching {:?}: {}", safe_path, e),
-                ));
-            }
-        };
-
-        let count = old_content.matches(search).count();
-        if count == 0 {
+        if search.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("Search block not found in file {:?}", path),
+                "`search` must not be empty. Use write_file to create or fully rewrite a file.",
             ));
         }
-        if count > 1 {
+        if search == replace {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "`search` and `replace` are identical; the patch would change nothing.",
+            ));
+        }
+
+        let old_content = tokio::fs::read_to_string(&safe_path).await.map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Failed to read file for patching {:?}: {}", safe_path, e),
+            )
+        })?;
+
+        // Work in LF space so CRLF files match model output; restore CRLF on write.
+        let uses_crlf = old_content.contains("\r\n");
+        let old_norm = old_content.replace("\r\n", "\n");
+        let search_norm = search.replace("\r\n", "\n");
+        let replace_norm = replace.replace("\r\n", "\n");
+
+        // 1) Exact match, 2) fallback ignoring trailing whitespace per line.
+        let exact_count = old_norm.matches(search_norm.as_str()).count();
+        let (range, used_fallback): ((usize, usize), bool) = if exact_count == 1 {
+            let start = old_norm.find(search_norm.as_str()).unwrap();
+            ((start, start + search_norm.len()), false)
+        } else if exact_count > 1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "Search block matches {} times in file {:?}. Must be unique.",
-                    count, path
+                    "Search block matches {} times in file {:?}. Include more surrounding lines so it is unique.",
+                    exact_count, path
                 ),
             ));
-        }
+        } else {
+            let fuzzy = find_lines_ignoring_trailing_ws(&old_norm, &search_norm);
+            match fuzzy.len() {
+                1 => (fuzzy[0], true),
+                0 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "Search block not found in file {:?}.{}",
+                            path,
+                            closest_match_hint(&old_norm, &search_norm)
+                        ),
+                    ));
+                }
+                n => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "Search block matches {} times in file {:?} (ignoring trailing whitespace). Make it unique.",
+                            n, path
+                        ),
+                    ));
+                }
+            }
+        };
 
-        let new_content = old_content.replacen(search, replace, 1);
+        let mut new_norm = String::with_capacity(old_norm.len() + replace_norm.len());
+        new_norm.push_str(&old_norm[..range.0]);
+        new_norm.push_str(&replace_norm);
+        new_norm.push_str(&old_norm[range.1..]);
+
+        let new_content = if uses_crlf {
+            new_norm.replace('\n', "\r\n")
+        } else {
+            new_norm.clone()
+        };
 
         println!(
-            "\n{}: {}",
+            "\n{}: {}{}",
             "PREVIEW PATCH FOR".bold().cyan(),
-            path.display().to_string().yellow()
+            path.display().to_string().yellow(),
+            if used_fallback {
+                " (matched ignoring trailing whitespace)".dimmed().to_string()
+            } else {
+                String::new()
+            }
         );
-        let diff = TextDiff::from_lines(old_content.as_str(), new_content.as_str());
+        let diff = TextDiff::from_lines(old_norm.as_str(), new_norm.as_str());
         let unified = diff
             .unified_diff()
             .header(&path.display().to_string(), &path.display().to_string())
@@ -335,9 +384,13 @@ impl ToolExecutor {
         Ok((safe_path, old_content, new_content))
     }
 
+
     fn format_diff(old: &str, new: &str) -> String {
-        let diff = TextDiff::from_lines(old, new);
-        diff.unified_diff().to_string()
+        let old = old.replace("\r\n", "\n");
+        let new = new.replace("\r\n", "\n");
+        TextDiff::from_lines(old.as_str(), new.as_str())
+            .unified_diff()
+            .to_string()
     }
 
     pub async fn apply_patch(
@@ -348,9 +401,12 @@ impl ToolExecutor {
         _search_len: usize,
         _replace_len: usize,
     ) -> Result<String, std::io::Error> {
-        let current = tokio::fs::read_to_string(safe_path)
-            .await
-            .unwrap_or_default();
+        let current = tokio::fs::read_to_string(safe_path).await.map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("Failed to re-read {:?} before applying patch: {}", safe_path, e),
+            )
+        })?;
         if current != expected_old_content {
             return Err(io::Error::new(
                 io::ErrorKind::Other,
@@ -360,6 +416,11 @@ impl ToolExecutor {
                 ),
             ));
         }
+    
+        // Checkpoint only now, after the patch is confirmed and about to be written.
+        self.create_git_checkpoint(&format!("rune: pre-patch checkpoint for {:?}", safe_path))
+            .await;
+    
         tokio::fs::write(safe_path, new_content).await?;
         let diff_summary = Self::format_diff(expected_old_content, new_content);
         Ok(format!(
@@ -871,6 +932,88 @@ fn wildcard_matches(pattern: &str, value: &str) -> bool {
         previous = current;
     }
     previous[value.len()]
+}
+
+/// Byte ranges in `haystack` where `needle` matches line-by-line, ignoring
+/// trailing whitespace on each line. Used as a fallback when the exact match fails.
+fn find_lines_ignoring_trailing_ws(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    let needle_lines: Vec<&str> = needle
+        .trim_end_matches('\n')
+        .split('\n')
+        .map(|l| l.trim_end())
+        .collect();
+    if needle_lines.is_empty() || needle_lines.iter().all(|l| l.is_empty()) {
+        return Vec::new();
+    }
+
+    // (start_offset, line_without_newline, has_newline)
+    let mut lines: Vec<(usize, &str, bool)> = Vec::new();
+    let mut offset = 0;
+    for chunk in haystack.split_inclusive('\n') {
+        let has_nl = chunk.ends_with('\n');
+        let body = chunk.strip_suffix('\n').unwrap_or(chunk);
+        lines.push((offset, body, has_nl));
+        offset += chunk.len();
+    }
+
+    let n = needle_lines.len();
+    let mut out = Vec::new();
+    if lines.len() < n {
+        return out;
+    }
+    for i in 0..=(lines.len() - n) {
+        let matches = (0..n).all(|j| lines[i + j].1.trim_end() == needle_lines[j]);
+        if matches {
+            let (last_start, last_body, last_has_nl) = lines[i + n - 1];
+            let mut end = last_start + last_body.len();
+            if needle.ends_with('\n') && last_has_nl {
+                end += 1;
+            }
+            out.push((lines[i].0, end));
+        }
+    }
+    out
+}
+
+/// Describe the file line most similar to the first non-empty line of `search`,
+/// so the model can correct its search block in one retry.
+fn closest_match_hint(content: &str, search: &str) -> String {
+    let Some(target) = search.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return String::new();
+    };
+    let mut best: Option<(usize, f32, &str)> = None;
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ratio = TextDiff::from_chars(target, trimmed).ratio();
+        if best.map_or(true, |(_, r, _)| ratio > r) {
+            best = Some((idx, ratio, line));
+        }
+    }
+    match best {
+        Some((idx, ratio, _)) if ratio >= 0.6 => {
+            let lines: Vec<&str> = content.lines().collect();
+            let start = idx.saturating_sub(1);
+            let end = (idx + 4).min(lines.len());
+            let snippet = lines[start..end]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| format!("{:>5}| {}", start + i + 1, l))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "\nClosest match is near line {} (similarity {:.0}%). Actual file content there:\n{}\n\
+                 Re-read that range with read_file and copy the search block exactly.",
+                idx + 1,
+                ratio * 100.0,
+                snippet
+            )
+        }
+        _ => "\nNo similar line found. The file may have changed; re-read it with read_file."
+            .to_string(),
+    }
 }
 
 fn path_matches_exclusions(root: &Path, path: &Path, patterns: &[String]) -> bool {
