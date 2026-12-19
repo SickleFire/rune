@@ -234,7 +234,8 @@ fn build_provider(
                     println!("[Rune: Using Gemini Cascading Provider with models: {models:?}]");
                 }
                 Arc::new(
-                    GeminiCascadingProvider::new(key, models).with_request_limits(interval, max_tpm),
+                    GeminiCascadingProvider::new(key, models)
+                        .with_request_limits(interval, max_tpm),
                 )
             } else {
                 Arc::new(
@@ -247,7 +248,10 @@ fn build_provider(
             OpenAIProvider::new(api_key(config, "openai"), model.to_string())
                 .with_reasoning_effort("none"),
         ),
-        "groq" => Arc::new(GroqProvider::new(api_key(config, "groq"), model.to_string())),
+        "groq" => Arc::new(GroqProvider::new(
+            api_key(config, "groq"),
+            model.to_string(),
+        )),
         "openrouter" => Arc::new(OpenRouterProvider::new(
             api_key(config, "openrouter"),
             model.to_string(),
@@ -280,8 +284,7 @@ fn build_provider(
                 println!("[Rune: Using LM Studio local provider at {url} (model: {model})]");
             }
             Arc::new(
-                OpenAIProvider::new("lm-studio-local".into(), model.to_string())
-                    .with_base_url(url),
+                OpenAIProvider::new("lm-studio-local".into(), model.to_string()).with_base_url(url),
             )
         }
         _ => return None,
@@ -488,7 +491,14 @@ fn prompt_line(label: &str) -> String {
 }
 
 fn mask_secret(value: &str) -> String {
-    let tail: String = value.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    let tail: String = value
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     if value.chars().count() <= 4 {
         "****".to_string()
     } else {
@@ -525,15 +535,24 @@ fn run_config_wizard() {
         }
     };
 
-    println!("{}", "=== Rune Configuration Editor (/config) ===".cyan().bold());
-    println!("Editing {} (other settings are preserved; backup saved as rune.toml.bak).", path.display());
+    println!(
+        "{}",
+        "=== Rune Configuration Editor (/config) ===".cyan().bold()
+    );
+    println!(
+        "Editing {} (other settings are preserved; backup saved as rune.toml.bak).",
+        path.display()
+    );
     println!("Press Enter to keep the current value.");
 
     let sections: [(&str, &[(&str, &str)]); 3] = [
         (
             "[1/3] Provider & API keys",
             &[
-                ("provider", "Default provider (gemini|openai|groq|openrouter|anthropic|ollama|lmstudio)"),
+                (
+                    "provider",
+                    "Default provider (gemini|openai|groq|openrouter|anthropic|ollama|lmstudio)",
+                ),
                 ("gemini_api_key", "Gemini API key"),
                 ("openai_api_key", "OpenAI API key"),
                 ("groq_api_key", "Groq API key"),
@@ -553,10 +572,7 @@ fn run_config_wizard() {
                 ("coder_model", "Coder model (multi-agent)"),
             ],
         ),
-        (
-            "[3/3] Database",
-            &[("mysql_url", "MySQL URL (optional)")],
-        ),
+        ("[3/3] Database", &[("mysql_url", "MySQL URL (optional)")]),
     ];
 
     for (title, fields) in sections {
@@ -584,7 +600,10 @@ fn run_config_wizard() {
     match save_config_table(path, &table) {
         Ok(()) => {
             println!("{}", format!("Updated {}", path.display()).green().bold());
-            println!("{}", "Restart Rune or use /provider to apply changes.".cyan());
+            println!(
+                "{}",
+                "Restart Rune or use /provider to apply changes.".cyan()
+            );
         }
         Err(e) => eprintln!("{}", format!("Failed to write rune.toml: {e}").red()),
     }
@@ -600,7 +619,10 @@ fn run_init_wizard() {
         }
     }
 
-    println!("{}", "=== Rune Configuration Wizard (/init) ===".cyan().bold());
+    println!(
+        "{}",
+        "=== Rune Configuration Wizard (/init) ===".cyan().bold()
+    );
     println!("Choose default provider:");
     for (i, p) in PROVIDERS.iter().enumerate() {
         println!("  {}) {p}", i + 1);
@@ -627,8 +649,16 @@ fn run_init_wizard() {
                 "http://localhost:1234/v1"
             };
             let url = prompt_line(&format!("Base URL [{default_url}]: "));
-            let url = if url.is_empty() { default_url.to_string() } else { url };
-            let key = if provider == "ollama" { "ollama_base_url" } else { "lm_studio_base_url" };
+            let url = if url.is_empty() {
+                default_url.to_string()
+            } else {
+                url
+            };
+            let key = if provider == "ollama" {
+                "ollama_base_url"
+            } else {
+                "lm_studio_base_url"
+            };
             table.insert(key.into(), url.into());
         }
         _ => {
@@ -640,7 +670,11 @@ fn run_init_wizard() {
     }
 
     let model = prompt_line(&format!("Model name [{def_model}]: "));
-    let model = if model.is_empty() { def_model.to_string() } else { model };
+    let model = if model.is_empty() {
+        def_model.to_string()
+    } else {
+        model
+    };
     let model_key = match provider {
         "lmstudio" => "lm_studio_model".to_string(),
         other => format!("{other}_model"),
@@ -650,7 +684,10 @@ fn run_init_wizard() {
     match save_config_table(path, &table) {
         Ok(()) => {
             println!("{}", format!("Generated {}", path.display()).green().bold());
-            println!("{}", "Restart Rune or use /provider to load the new configuration.".cyan());
+            println!(
+                "{}",
+                "Restart Rune or use /provider to load the new configuration.".cyan()
+            );
         }
         Err(e) => eprintln!("{}", format!("Failed to write rune.toml: {e}").red()),
     }
@@ -676,33 +713,99 @@ impl RuneConfigDefaults {
 const TOOL_LIST: &[(&str, &str)] = &[
     ("list_files", "List files and directories in a given path"),
     ("read_file", "Read a file's text, optionally a line range"),
-    ("write_file", "Write or overwrite a file (requires confirmation)"),
-    ("patch_file", "Surgical search-and-replace patch (requires confirmation)"),
+    (
+        "write_file",
+        "Write or overwrite a file (requires confirmation)",
+    ),
+    (
+        "patch_file",
+        "Surgical search-and-replace patch (requires confirmation)",
+    ),
     ("search_code", "Instant BM25 code search via cix binary"),
     ("search_symbol", "List the symbols of a file via cix"),
-    ("execute_commands", "Run a single shell command (requires confirmation)"),
-    ("execute_batch", "Run sequential shell commands (requires confirmation)"),
+    (
+        "execute_commands",
+        "Run a single shell command (requires confirmation)",
+    ),
+    (
+        "execute_batch",
+        "Run sequential shell commands (requires confirmation)",
+    ),
     ("git_status", "Check the current git status"),
-    ("git_diff", "Show working-tree changes, optionally for one path"),
-    ("git_commit", "Stage all changes and commit (requires confirmation)"),
-    ("undo_git_checkpoint", "Undo the last file mutation via git stash checkpoint"),
-    ("github_read_issue", "Read GitHub issue details & comments (--github)"),
-    ("github_read_pr_diff", "Fetch a GitHub PR diff for review (--github)"),
-    ("github_create_issue", "Create a GitHub issue (confirmation) (--github)"),
-    ("github_create_comment", "Comment on a GitHub issue or PR (confirmation) (--github)"),
-    ("github_create_pull_request", "Create a GitHub pull request (confirmation) (--github)"),
-    ("mysql_list_tables", "List tables in the MySQL database (--mysql)"),
-    ("mysql_describe_table", "Describe a MySQL table's columns (--mysql)"),
-    ("mysql_execute_query", "Execute SQL against the MySQL database (--mysql)"),
-    ("docker_list_containers", "List Docker containers (--docker)"),
+    (
+        "git_diff",
+        "Show working-tree changes, optionally for one path",
+    ),
+    (
+        "git_commit",
+        "Stage all changes and commit (requires confirmation)",
+    ),
+    (
+        "undo_git_checkpoint",
+        "Undo the last file mutation via git stash checkpoint",
+    ),
+    (
+        "github_read_issue",
+        "Read GitHub issue details & comments (--github)",
+    ),
+    (
+        "github_read_pr_diff",
+        "Fetch a GitHub PR diff for review (--github)",
+    ),
+    (
+        "github_create_issue",
+        "Create a GitHub issue (confirmation) (--github)",
+    ),
+    (
+        "github_create_comment",
+        "Comment on a GitHub issue or PR (confirmation) (--github)",
+    ),
+    (
+        "github_create_pull_request",
+        "Create a GitHub pull request (confirmation) (--github)",
+    ),
+    (
+        "mysql_list_tables",
+        "List tables in the MySQL database (--mysql)",
+    ),
+    (
+        "mysql_describe_table",
+        "Describe a MySQL table's columns (--mysql)",
+    ),
+    (
+        "mysql_execute_query",
+        "Execute SQL against the MySQL database (--mysql)",
+    ),
+    (
+        "docker_list_containers",
+        "List Docker containers (--docker)",
+    ),
     ("docker_container_logs", "Fetch container logs (--docker)"),
-    ("docker_start_container", "Start a container (confirmation) (--docker)"),
-    ("docker_stop_container", "Stop a container (confirmation) (--docker)"),
+    (
+        "docker_start_container",
+        "Start a container (confirmation) (--docker)",
+    ),
+    (
+        "docker_stop_container",
+        "Stop a container (confirmation) (--docker)",
+    ),
     ("docker_list_images", "List local Docker images (--docker)"),
-    ("docker_inspect_container", "Inspect container config and state (--docker)"),
-    ("godot_inspect_scene", "Inspect the active Godot scene (--godot)"),
-    ("godot_inspect_node_properties", "Inspect Godot node properties (--godot)"),
-    ("godot_create_node", "Create a Godot node (confirmation) (--godot)"),
+    (
+        "docker_inspect_container",
+        "Inspect container config and state (--docker)",
+    ),
+    (
+        "godot_inspect_scene",
+        "Inspect the active Godot scene (--godot)",
+    ),
+    (
+        "godot_inspect_node_properties",
+        "Inspect Godot node properties (--godot)",
+    ),
+    (
+        "godot_create_node",
+        "Create a Godot node (confirmation) (--godot)",
+    ),
 ];
 
 const HELP_LIST: &[(&str, &str)] = &[
@@ -713,15 +816,30 @@ const HELP_LIST: &[(&str, &str)] = &[
     ("/auto [on|off]", "Toggle or set auto-approve mode"),
     ("/plan [task]", "Enable planning mode (no mutating tools)"),
     ("/execute", "Enable execution mode"),
-    ("/provider [name] [model]", "Switch or view provider (gemini|openai|groq|openrouter|anthropic|ollama|lmstudio)"),
+    (
+        "/provider [name] [model]",
+        "Switch or view provider (gemini|openai|groq|openrouter|anthropic|ollama|lmstudio)",
+    ),
     ("/model [name]", "View or switch model"),
-    ("/render [file]", "Render rune-notes into an HTML knowledge graph"),
+    (
+        "/render [file]",
+        "Render rune-notes into an HTML knowledge graph",
+    ),
     ("/init", "Generate rune.toml interactively"),
-    ("/config", "Edit rune.toml interactively (preserves other settings)"),
-    ("/clear or /reset", "Reset the conversation (rebuilds the orchestrator)"),
+    (
+        "/config",
+        "Edit rune.toml interactively (preserves other settings)",
+    ),
+    (
+        "/clear or /reset",
+        "Reset the conversation (rebuilds the orchestrator)",
+    ),
     ("/undo", "Undo the last file mutation"),
     ("/automations", "List configured automations"),
-    ("/automation ...", "Run, approve, revoke, or schedule an automation"),
+    (
+        "/automation ...",
+        "Run, approve, revoke, or schedule an automation",
+    ),
     ("exit or quit", "Exit the application"),
 ];
 
@@ -1054,7 +1172,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             println!(
                                 "{}  [{}; {}; {}; {}]",
                                 automation.name,
-                                if automation.enabled { "enabled" } else { "disabled" },
+                                if automation.enabled {
+                                    "enabled"
+                                } else {
+                                    "disabled"
+                                },
                                 automation.trigger_description(),
                                 approval,
                                 schedule_status
@@ -1353,7 +1475,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         auto_approve = !auto_approve;
                         println!(
                             "Auto-approve mode is now: {}",
-                            if auto_approve { "ENABLED".green() } else { "DISABLED".yellow() }
+                            if auto_approve {
+                                "ENABLED".green()
+                            } else {
+                                "DISABLED".yellow()
+                            }
                         );
                     }
                     continue;
@@ -1402,8 +1528,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         if needs_key && api_key(&config, &name).is_empty() {
                             println!(
                                 "{}",
-                                format!("No API key found for '{name}' (rune.toml or environment).")
-                                    .red()
+                                format!(
+                                    "No API key found for '{name}' (rune.toml or environment)."
+                                )
+                                .red()
                             );
                             continue;
                         }
@@ -1418,7 +1546,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
                         // Always set the model together with the provider so the old
                         // provider's model name is never sent to the new API.
-                        orchestrator.set_provider_all(Arc::clone(&new_provider), Some(model.clone()));
+                        orchestrator
+                            .set_provider_all(Arc::clone(&new_provider), Some(model.clone()));
                         current_provider = new_provider;
                         active_model = model.clone();
                         model_override = Some(model);

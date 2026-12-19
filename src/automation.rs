@@ -801,14 +801,21 @@ mod tests {
 
         let result = match result {
             Ok(res) => res,
-            Err(error) if error.contains("Could not start Python interpreter") || error.contains("python") || error.contains("No such file or directory") || error.contains("The system cannot find the file specified") => {
+            Err(error)
+                if error.contains("Could not start Python interpreter")
+                    || error.contains("python")
+                    || error.contains("No such file or directory")
+                    || error.contains("The system cannot find the file specified") =>
+            {
                 eprintln!("Skipping Python execution test: {error}");
                 return;
             }
             Err(error) => {
                 // If python isn't installed in the test environment, skip gracefully instead of failing
                 if error.contains("os error 2") || error.contains("os error 3") {
-                    eprintln!("Skipping Python execution test due to missing python executable: {error}");
+                    eprintln!(
+                        "Skipping Python execution test due to missing python executable: {error}"
+                    );
                     return;
                 }
                 panic!("Python script failed unexpectedly: {error}");
@@ -816,7 +823,10 @@ mod tests {
         };
 
         if !result.success {
-            eprintln!("Python execution returned non-success (Python might not be installed or configured in PATH): stdout={}", result.output);
+            eprintln!(
+                "Python execution returned non-success (Python might not be installed or configured in PATH): stdout={}",
+                result.output
+            );
             return;
         }
         assert!(result.truncated);

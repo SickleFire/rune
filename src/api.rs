@@ -188,7 +188,10 @@ impl LLMProvider for GeminiCascadingProvider {
                 },
             };
 
-            match provider.complete(history, tools, candidate_model, on_text).await {
+            match provider
+                .complete(history, tools, candidate_model, on_text)
+                .await
+            {
                 Ok(resp) => return Ok(resp),
                 Err(err) => {
                     if idx + 1 < candidates.len() {

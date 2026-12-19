@@ -357,7 +357,9 @@ impl ToolExecutor {
             "PREVIEW PATCH FOR".bold().cyan(),
             path.display().to_string().yellow(),
             if used_fallback {
-                " (matched ignoring trailing whitespace)".dimmed().to_string()
+                " (matched ignoring trailing whitespace)"
+                    .dimmed()
+                    .to_string()
             } else {
                 String::new()
             }
@@ -384,7 +386,6 @@ impl ToolExecutor {
         Ok((safe_path, old_content, new_content))
     }
 
-
     fn format_diff(old: &str, new: &str) -> String {
         let old = old.replace("\r\n", "\n");
         let new = new.replace("\r\n", "\n");
@@ -404,7 +405,10 @@ impl ToolExecutor {
         let current = tokio::fs::read_to_string(safe_path).await.map_err(|e| {
             io::Error::new(
                 e.kind(),
-                format!("Failed to re-read {:?} before applying patch: {}", safe_path, e),
+                format!(
+                    "Failed to re-read {:?} before applying patch: {}",
+                    safe_path, e
+                ),
             )
         })?;
         if current != expected_old_content {
@@ -416,11 +420,11 @@ impl ToolExecutor {
                 ),
             ));
         }
-    
+
         // Checkpoint only now, after the patch is confirmed and about to be written.
         self.create_git_checkpoint(&format!("rune: pre-patch checkpoint for {:?}", safe_path))
             .await;
-    
+
         tokio::fs::write(safe_path, new_content).await?;
         let diff_summary = Self::format_diff(expected_old_content, new_content);
         Ok(format!(
